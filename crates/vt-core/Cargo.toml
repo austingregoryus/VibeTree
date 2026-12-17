@@ -1,0 +1,15 @@
+[package]
+name = "vt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+bytemuck.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+winreg.workspace = true
+windows-sys.workspace = true

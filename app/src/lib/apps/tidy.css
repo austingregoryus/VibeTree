@@ -1,0 +1,330 @@
+/* Shared by the Leftovers and Broken entries sections of the Apps view. Every rule sits under
+   .tidy, so nothing here reaches other views. */
+
+.tidy {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  height: 100%;
+  min-height: 0;
+}
+@media (max-width: 1240px) {
+  .tidy {
+    grid-template-columns: minmax(0, 1fr) 270px;
+  }
+}
+.tidy .main {
+  container-type: inline-size;
+  position: relative;
+  display: grid;
+  grid-template-rows: auto auto auto 32px 1fr;
+  min-height: 0;
+}
+.tidy .mh {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px 10px;
+}
+.tidy .title {
+  flex: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+}
+.tidy h2 {
+  margin: 0;
+  font: 600 20px/28px var(--display);
+}
+.tidy .icon {
+  width: 32px;
+  padding: 0;
+  justify-content: center;
+}
+.tidy .note {
+  margin: 0 16px 10px;
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--layer2);
+  color: var(--text2);
+  font-size: 12px;
+  align-items: flex-start;
+}
+.tidy .note svg {
+  color: var(--accent);
+  margin-top: 1px;
+  flex: none;
+}
+.tidy .note.warn svg {
+  color: var(--warn);
+}
+.tidy .chips {
+  display: flex;
+  gap: 6px;
+  padding: 0 16px 10px;
+  flex-wrap: wrap;
+}
+.tidy .chips button {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 14px;
+  border: 1px solid var(--stroke2);
+  background: transparent;
+  color: var(--text2);
+  font-size: 12px;
+}
+.tidy .chips button:hover {
+  background: var(--hover);
+}
+.tidy .chips button.on {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--text);
+}
+.tidy .chips .num {
+  color: var(--text3);
+  font-size: 11px;
+}
+.tidy .thead,
+.tidy .row {
+  display: grid;
+  grid-template-columns: var(--cols);
+  gap: 0 10px;
+  align-items: center;
+  padding: 0 16px 0 8px;
+}
+.tidy .thead {
+  font-size: 12px;
+  color: var(--text3);
+  border-top: 1px solid var(--stroke);
+  border-bottom: 1px solid var(--stroke);
+}
+.tidy .thead > span:first-child,
+.tidy .row > span:first-child {
+  display: grid;
+  place-items: center;
+}
+.tidy .rows {
+  overflow: auto;
+  padding: 4px 4px 80px;
+}
+.tidy .row {
+  height: 48px;
+  border-radius: 4px;
+}
+.tidy .row:hover {
+  background: var(--hover);
+}
+.tidy .row.on {
+  background: var(--sel);
+}
+.tidy .nt {
+  display: grid;
+  min-width: 0;
+}
+.tidy .nt b {
+  font-weight: 600;
+}
+.tidy .nt b,
+.tidy .nt span,
+.tidy .clip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tidy .nt span {
+  font-size: 12px;
+}
+.tidy .r {
+  text-align: right;
+}
+.tidy .empty {
+  padding: 24px 16px;
+  margin: 0;
+}
+.tidy .bad {
+  color: var(--bad);
+}
+.tidy .small {
+  font-size: 12px;
+}
+.tidy .bar {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px 10px 16px;
+  border-radius: 8px;
+  background: var(--raised);
+  box-shadow: var(--shadow);
+  transform: translateY(140%);
+  transition: transform 0.18s ease-out;
+}
+.tidy .bar.show {
+  transform: none;
+}
+.tidy .bar b {
+  font-size: 14px;
+  font-weight: 600;
+}
+.tidy .spacer {
+  flex: 1;
+}
+.tidy .inspect {
+  border-left: 1px solid var(--stroke);
+  padding: 18px 16px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tidy .inspect p {
+  margin: 0;
+}
+.tidy h4 {
+  margin: 0;
+  font: 600 16px/22px var(--display);
+  word-break: break-word;
+}
+.tidy dl {
+  margin: 0;
+  display: grid;
+  gap: 2px;
+}
+.tidy dt {
+  font-size: 12px;
+  color: var(--text3);
+  margin-top: 10px;
+}
+.tidy dd {
+  margin: 0;
+  color: var(--text2);
+  word-break: break-word;
+}
+.tidy code {
+  display: block;
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--layer2);
+  word-break: break-all;
+  margin-top: 4px;
+}
+.tidy .path {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  text-align: left;
+  border: 0;
+  background: var(--layer2);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11px;
+  color: var(--text2);
+  word-break: break-all;
+}
+.tidy .path:hover {
+  background: var(--sel);
+}
+.tidy .guess {
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 600;
+}
+.tidy .scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.4);
+  display: grid;
+  place-items: center;
+  z-index: 40;
+}
+.tidy .dialog {
+  width: min(560px, calc(100% - 32px));
+  max-height: calc(100% - 64px);
+  overflow: auto;
+  padding: 24px;
+  border-radius: 8px;
+  background: var(--raised);
+  box-shadow: var(--shadow);
+  display: grid;
+  gap: 14px;
+}
+.tidy .dialog > p {
+  margin: -6px 0 0;
+  font-size: 12px;
+}
+.tidy .order {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  max-height: 280px;
+  overflow: auto;
+}
+.tidy .order li {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  min-height: 34px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--stroke);
+}
+.tidy .order .st {
+  display: grid;
+  place-items: center;
+  color: var(--text3);
+}
+.tidy .order .st.done {
+  color: var(--good);
+}
+.tidy .order .st.failed {
+  color: var(--bad);
+}
+.tidy .order .st.unknown {
+  color: var(--warn);
+}
+.tidy .order .jn {
+  display: grid;
+  min-width: 0;
+}
+.tidy p.line {
+  margin: 0;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  font-size: 12px;
+  color: var(--text2);
+}
+.tidy p.line svg {
+  flex: none;
+  margin-top: 1px;
+}
+.tidy .dlg-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.tidy .spin {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--sel);
+  border-top-color: var(--accent);
+  animation: tidy-spin 0.8s linear infinite;
+}
+@keyframes tidy-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

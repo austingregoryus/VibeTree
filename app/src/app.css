@@ -1,0 +1,222 @@
+/* VibeTree — Windows 11 native feel: mica base, layered surfaces, one accent. */
+
+:root {
+  --mica: #1f1f22;
+  --layer: #272729;
+  --layer2: #2c2c2f;
+  --raised: #303034;
+  --stroke: rgba(255, 255, 255, 0.07);
+  --stroke2: rgba(255, 255, 255, 0.13);
+  --text: #fff;
+  --text2: rgba(255, 255, 255, 0.76);
+  --text3: rgba(255, 255, 255, 0.58);
+  --hover: rgba(255, 255, 255, 0.05);
+  --sel: rgba(255, 255, 255, 0.085);
+  --accent: #4cc2ff;
+  --accent-text: #00243a;
+  --accent-soft: rgba(76, 194, 255, 0.14);
+  --warn: #e3a33f;
+  --bad: #ff8a80;
+  --good: #6ccb5f;
+  --shadow: 0 8px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --font: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+  --display: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif;
+  --mono: 'Cascadia Mono', 'Cascadia Code', Consolas, monospace;
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --mica: #eceef1;
+    --layer: #fbfbfb;
+    --layer2: #f4f5f7;
+    --raised: #ffffff;
+    --stroke: rgba(0, 0, 0, 0.07);
+    --stroke2: rgba(0, 0, 0, 0.13);
+    --text: #1b1b1b;
+    --text2: rgba(0, 0, 0, 0.72);
+    --text3: rgba(0, 0, 0, 0.55);
+    --hover: rgba(0, 0, 0, 0.04);
+    --sel: rgba(0, 0, 0, 0.065);
+    --accent: #005fb8;
+    --accent-text: #ffffff;
+    --accent-soft: rgba(0, 95, 184, 0.1);
+    --warn: #9d5d00;
+    --bad: #c42b1c;
+    --good: #0f7b0f;
+    --shadow: 0 8px 32px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.06);
+    color-scheme: light;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--mica);
+  color: var(--text);
+  font: 13px/18px var(--font);
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: default;
+}
+
+.num {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.muted {
+  color: var(--text3);
+}
+
+.btn {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 4px;
+  border: 1px solid var(--stroke2);
+  background: var(--raised);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.btn:hover {
+  background: color-mix(in srgb, var(--raised), var(--text) 5%);
+}
+.btn:active {
+  background: var(--layer2);
+  color: var(--text2);
+}
+.btn:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+.btn.primary {
+  background: var(--accent);
+  color: var(--accent-text);
+  border-color: transparent;
+  font-weight: 600;
+}
+.btn.primary:hover {
+  background: color-mix(in srgb, var(--accent), var(--mica) 10%);
+}
+.btn.subtle {
+  background: transparent;
+  border-color: transparent;
+}
+.btn.subtle:hover {
+  background: var(--hover);
+}
+.btn.small {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.chk {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border-radius: 3px;
+  border: 1px solid var(--text3);
+  display: inline-grid;
+  place-content: center;
+  flex: none;
+}
+.chk:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.chk:checked::after {
+  content: '';
+  width: 9px;
+  height: 5px;
+  border: 2px solid var(--accent-text);
+  border-top: 0;
+  border-right: 0;
+  transform: translateY(-1px) rotate(-45deg);
+}
+.chk:indeterminate {
+  border-color: var(--accent);
+}
+.chk:indeterminate::after {
+  content: '';
+  width: 8px;
+  height: 2px;
+  background: var(--accent);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  background: var(--sel);
+  color: var(--text2);
+  white-space: nowrap;
+}
+.badge.warn {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+}
+.badge.accent {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+/* Dialogs take focus themselves; the ring belongs on the controls inside. */
+[role='dialog']:focus-visible {
+  outline: none;
+}
+
+::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--stroke2);
+  border-radius: 6px;
+  border: 4px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--text3);
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
