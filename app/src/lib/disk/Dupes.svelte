@@ -11,6 +11,7 @@
 </script>
 
 <script>
+  import Responsibility from '../Responsibility.svelte';
   import Icon from '../Icon.svelte';
   import { modal } from '../a11y.js';
   import { api, bytes, count, date, ago, duration, pct, plural, errText } from '../api.js';
@@ -465,6 +466,7 @@
           <div class="num small">{t.path}</div>
         {/each}
       </div>
+      <Responsibility />
       <div class="hl-btns">
         <button class="btn subtle" data-autofocus disabled={linking} onclick={() => (linkGroup = null)}>Cancel</button>
         <button class="btn primary" disabled={linking} onclick={runHardlink}>{linking ? 'Linking…' : 'Merge with hard links'}</button>

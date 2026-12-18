@@ -1,4 +1,5 @@
 <script>
+  import Responsibility from '../Responsibility.svelte';
   // Folders that programs no longer installed probably left behind. Guesses: nothing is
   // ever pre-checked, removal is to the Recycle Bin only, and only from your own folders.
   import { SvelteSet } from 'svelte/reactivity';
@@ -202,6 +203,7 @@
               </li>
             {/each}
           </ol>
+          <Responsibility />
           <div class="dlg-actions">
             <button class="btn" disabled={phase === 'running'} onclick={close}>Cancel</button>
             <button class="btn primary" disabled={phase === 'running'} onclick={run}>{phase === 'running' ? 'Moving…' : 'Move to Recycle Bin'}</button>

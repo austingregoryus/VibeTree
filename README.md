@@ -22,7 +22,13 @@ Get the installer from the [latest release](https://github.com/austingregoryus/V
 
 The installer isn't code-signed yet, so Windows SmartScreen may warn about an unknown publisher. Choose **More info**, then **Run anyway**, or build it yourself from source (see [Building](#building)).
 
-> **Status: early.** VibeTree moves files to the Recycle Bin, runs uninstallers, removes registry entries and compresses folders. Every destructive step asks first and re-checks its target, but the project is young. Keep backups, and read each confirmation before you approve it.
+> [!WARNING]
+> **You are responsible for what you remove.** VibeTree moves files to the Recycle Bin, deletes caches and build folders, runs uninstallers, removes registry entries, merges files into hard links and compresses folders. Some of these can't be undone.
+>
+> - Check every item in each confirmation before you approve it. VibeTree only suggests; you decide.
+> - The project is early. A rule, a size or a suggestion can be wrong for your machine.
+> - Keep backups of anything you can't replace, and make a restore point before large cleanups.
+> - VibeTree is provided as is, without warranty of any kind. Its authors and contributors aren't liable for lost data, broken programs or any other damage from using it. See [Disclaimer](#disclaimer) and the [MIT license](LICENSE).
 
 ## What it does
 
@@ -187,8 +193,16 @@ Deletion never follows links. The folder being emptied must not be a junction or
 - Cancelling an uninstall batch stops it after the app that is running.
 - Admin jobs refuse to run if any folder on the way to `%LOCALAPPDATA%\VibeTree\tmp` is a junction or symlink (a relocated profile, say). The error names the folder.
 - Admin jobs need the UAC prompt to be approved by the same account that runs the app. If a standard user types another administrator's password, the broker runs as that account and the app can't reach it.
-- Merging duplicates into hard links makes them one file: editing one copy changes all of them. Use it for files you don't edit, such as installers, media and archives.
+- Merging duplicates into hard links makes them one file: editing one copy changes all of them. Use it for files you don't edit, such as installers, media and archives. It only links files you own that no other account can change, and skips a copy whose permissions differ from the one kept, because linked names share one set of permissions.
 - Not built yet: scheduled scans, reports and exports, and GPU use per app.
+
+## Disclaimer
+
+VibeTree changes files, programs and settings on your computer, but only the ones you confirm. Before you approve a confirmation, check every item in it: what it is, where it is, and what removing it costs. If you aren't sure about an item, leave it.
+
+VibeTree is provided "as is", without warranty of any kind, express or implied, including fitness for a particular purpose. You use it at your own risk. You alone are responsible for what you remove or change with it and for any data that is lost as a result. The authors and contributors aren't liable for any claim, damages or other liability, including lost data, broken programs or an unbootable system, arising from its use. The Recycle Bin, the `.reg` backups and the other safeguards described above reduce the risk, but they don't remove it. Keep your own backups.
+
+The first time it starts, the app asks you to confirm that you understand this, and every confirmation that removes or changes something repeats a short reminder.
 
 ## License
 

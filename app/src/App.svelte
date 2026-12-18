@@ -1,4 +1,6 @@
 <script>
+  import Responsibility from './lib/Responsibility.svelte';
+  import FirstRun from './lib/FirstRun.svelte';
   import { onMount } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon from './lib/Icon.svelte';
@@ -251,6 +253,7 @@
                   {#if bypassItems.length}
                     <p class="warn">{bypassItems.length} {bypassItems.length === 1 ? 'item is' : 'items are'} on a network share and will be deleted permanently.</p>
                   {/if}
+                  <Responsibility />
                   <div class="tp-confirm-btns">
                     <button class="btn subtle" disabled={recycling} onclick={() => (confirmRecycle = false)}>Cancel</button>
                     <button class="btn primary" disabled={recycling || !!app.scanning} onclick={recycleStaged}>
@@ -349,6 +352,8 @@
     <span>{app.env?.elevated ? 'Administrator' : 'Standard user'}</span>
     {#if !inTauri}<span class="sep"></span><span class="warn">Sample data (browser preview)</span>{/if}
   </footer>
+
+  <FirstRun />
 
   {#if app.toast}
     <div class="toast {app.toast.kind}" role="status" data-inert-skip>

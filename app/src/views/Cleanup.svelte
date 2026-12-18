@@ -1,4 +1,5 @@
 <script>
+  import Responsibility from '../lib/Responsibility.svelte';
   import { untrack } from 'svelte';
   import { SvelteSet, SvelteMap } from 'svelte/reactivity';
   import Icon from '../lib/Icon.svelte';
@@ -555,6 +556,7 @@
         {wofAsk.algo === 'lzx' ? 'Maximum compression saves the most but is the slowest.' : ''}
         This can take a long time when there are many files. Files stay where they are and open as before, and you can uncompress the folder later.
       </p>
+      <Responsibility />
       <div class="dlg-actions">
         <button class="btn" data-autofocus onclick={() => (wofAsk = null)}>Cancel</button>
         <button class="btn primary" onclick={() => runWof(wofAsk.x, wofAsk.algo)}>Compress</button>
@@ -599,6 +601,7 @@
         {#if adminCount}
           <p class="note"><Icon name="shield" size={14} />{plural(adminCount, 'item')} need administrator rights.{app.env?.elevated ? '' : ' Windows asks once for all of them.'}</p>
         {/if}
+        <Responsibility />
         <div class="dlg-actions">
           <button class="btn" onclick={() => (phase = 'browse')}>Cancel</button>
           <button class="btn primary" onclick={run}>Clean {plural(selCount, 'item')}</button>

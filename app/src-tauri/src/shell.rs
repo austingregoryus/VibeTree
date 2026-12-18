@@ -17,8 +17,14 @@ pub fn reveal(path: &str) -> anyhow::Result<()> {
         fn SHOpenFolderAndSelectItems(pidl_folder: *const core::ffi::c_void, cidl: u32, apidl: *const *const core::ffi::c_void, dw_flags: u32) -> i32;
     }
 
-    let clean = path.strip_prefix("\\\\?\\").unwrap_or(path).trim();
-    anyhow::ensure!(!clean.is_empty() && !clean.chars().any(|c| c.is_control()), "invalid path");
+    let unc;
+    let clean = if let Some(rest) = path.strip_prefix("\\\\?\\UNC\\") {
+        unc = format!("\\\\{rest}");
+        unc.trim()
+    } else {
+        path.strip_prefix("\\\\?\\").unwrap_or(path).trim()
+    };
+    anyhow::ensure!(is_plain_absolute(clean), "invalid path");
     let p = if clean.len() == 2 && clean.as_bytes()[1] == b':' {
         format!("{clean}\\")
     } else if clean.len() == 3 && clean.as_bytes()[1] == b':' && clean.ends_with('\\') {
@@ -48,10 +54,36 @@ pub fn reveal(path: &str) -> anyhow::Result<()> {
             return Ok(());
         }
     }
-    // Fallback for drive roots or virtual paths where ILCreateFromPathW returns null.
-    anyhow::ensure!(!p.contains('"'), "invalid path");
-    Command::new("explorer.exe").arg(&p).spawn()?;
+    // Fallback when the shell call fails. Always `/select,`: Explorer given a bare path to a
+    // program would run it instead of showing it.
+    anyhow::ensure!(std::fs::symlink_metadata(&p).is_ok(), "path not found");
+    Command::new("explorer.exe").raw_arg(format!("/select,\"{p}\"")).spawn()?;
     Ok(())
+}
+
+/// An absolute `X:\…` or `\\server\share\…` path with nothing Explorer could read as a
+/// switch, a shell namespace or a second argument.
+fn is_plain_absolute(p: &str) -> bool {
+    let b = p.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\');
+    let unc = p.starts_with("\\\\") && p.len() > 2 && !p[2..].starts_with('\\') && !p[2..].starts_with('?') && !p[2..].starts_with('.');
+    let rest = if drive { &p[2..] } else { p };
+    (drive || unc) && !rest.contains(':') && !p.contains('"') && !p.chars().any(|c| c.is_control())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_plain_absolute;
+
+    #[test]
+    fn reveal_accepts_only_plain_absolute_paths() {
+        for ok in ["C:", "C:\\", "D:\\Games\\a, b.exe", "\\\\server\\share\\file.txt"] {
+            assert!(is_plain_absolute(ok), "{ok}");
+        }
+        for bad in ["", "relative\\x.exe", "/select,C:\\x", "shell:RecycleBinFolder", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "C:\\a\\b:stream", "C:\\a\"b", "\\\\?\\C:\\x", "\\\\.\\pipe\\x", "C:x.exe"] {
+            assert!(!is_plain_absolute(bad), "{bad}");
+        }
+    }
 }
 
 pub fn open_terminal(dir: &str) -> anyhow::Result<()> {

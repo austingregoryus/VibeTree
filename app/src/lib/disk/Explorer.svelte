@@ -1,4 +1,5 @@
 <script>
+  import Responsibility from '../Responsibility.svelte';
   import { save } from '@tauri-apps/plugin-dialog';
   import Icon from '../Icon.svelte';
   import TreeTable from './TreeTable.svelte';
@@ -249,6 +250,7 @@
         The files in this folder will be expanded to their full size, so it can need a lot of free space
         (up to about {bytes(Math.max(uncompAsk.size - uncompAsk.alloc, 0))} more than it uses now). With {count(uncompAsk.files)} files this can take a long time.
       </p>
+      <Responsibility />
       <div class="dlg-actions">
         <button class="btn" data-autofocus onclick={() => (uncompAsk = null)}>Cancel</button>
         <button class="btn primary" onclick={uncompressSel}>Uncompress</button>

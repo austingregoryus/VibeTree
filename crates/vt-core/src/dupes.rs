@@ -774,6 +774,7 @@ fn is_hardlink_blocked(path: &str, onedrive: &[String]) -> bool {
         "\\program files (x86)\\",
         "\\programdata\\",
         "\\appdata\\",
+        "\\users\\public\\",
         "\\$recycle.bin\\",
         "\\system volume information\\",
         "\\.git\\",
@@ -785,6 +786,118 @@ fn is_hardlink_blocked(path: &str, onedrive: &[String]) -> bool {
         let rl = r.trim_end_matches('\\').to_ascii_lowercase();
         !rl.is_empty() && (low == rl || low.starts_with(&format!("{rl}\\")))
     })
+}
+
+/// The owner and access list of an open file, as far as hard-link merging cares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileSecurity {
+    /// Owner SID, like `S-1-5-21-…`.
+    owner: String,
+    /// The access list in SDDL form. Linked names share one access list, so a target is
+    /// only replaced when its list is the same as the kept file's.
+    dacl: String,
+    /// Whether an allow entry gives write, permission or ownership rights to anyone other
+    /// than `me`, SYSTEM or Administrators, or the file has no access list at all.
+    others_can_write: bool,
+}
+
+/// The SID of the account VibeTree runs as.
+fn current_user_sid() -> Option<String> {
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut tok = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return None;
+        }
+        let _g = crate::win::Handle(tok);
+        let mut len = 0u32;
+        GetTokenInformation(tok, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        if len == 0 {
+            return None;
+        }
+        // u64 storage keeps TOKEN_USER aligned.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        if GetTokenInformation(tok, TokenUser, buf.as_mut_ptr() as *mut _, len, &mut len) == 0 {
+            return None;
+        }
+        sid_string((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid)
+    }
+}
+
+fn sid_string(sid: windows_sys::Win32::Security::PSID) -> Option<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    unsafe {
+        let mut s: *mut u16 = std::ptr::null_mut();
+        if sid.is_null() || ConvertSidToStringSidW(sid, &mut s) == 0 {
+            return None;
+        }
+        let n = (0..).take_while(|&i| *s.add(i) != 0).count();
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+        LocalFree(s as _);
+        Some(out)
+    }
+}
+
+/// Reads the owner and access list of a file through a handle opened with read access.
+/// `None` when they can't be read, or the list holds an entry type this doesn't know.
+fn file_security(h: windows_sys::Win32::Foundation::HANDLE, me: &str) -> Option<FileSecurity> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    // FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, FILE_WRITE_ATTRIBUTES, WRITE_DAC,
+    // WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE. DELETE is left out: it only removes one name.
+    const WRITE_BITS: u32 = 0x2 | 0x4 | 0x10 | 0x100 | 0x40000 | 0x80000 | 0x1000_0000 | 0x4000_0000;
+    const SYSTEM: &str = "S-1-5-18";
+    const ADMINS: &str = "S-1-5-32-544";
+    let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let (mut owner, mut dacl, mut sd): (PSID, *mut ACL, PSECURITY_DESCRIPTOR) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    unsafe {
+        if GetSecurityInfo(h, SE_FILE_OBJECT, what, &mut owner, std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut sd) != 0 {
+            return None;
+        }
+        let result = (|| {
+            let owner = sid_string(owner)?;
+            let mut others_can_write = dacl.is_null();
+            if !dacl.is_null() {
+                for i in 0..(*dacl).AceCount as u32 {
+                    let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                    if GetAce(dacl, i, &mut ace) == 0 {
+                        return None;
+                    }
+                    let hdr = &*(ace as *const ACE_HEADER);
+                    // INHERIT_ONLY_ACE entries apply to children only.
+                    if hdr.AceFlags & 0x8 != 0 {
+                        continue;
+                    }
+                    match hdr.AceType {
+                        // ACCESS_ALLOWED_ACE_TYPE
+                        0 => {
+                            let a = ace as *const ACCESS_ALLOWED_ACE;
+                            let sid = sid_string(std::ptr::addr_of!((*a).SidStart) as PSID)?;
+                            if (*a).Mask & WRITE_BITS != 0 && sid != me && sid != SYSTEM && sid != ADMINS {
+                                others_can_write = true;
+                            }
+                        }
+                        // ACCESS_DENIED_ACE_TYPE only takes rights away.
+                        1 => {}
+                        _ => return None,
+                    }
+                }
+            }
+            let mut s: *mut u16 = std::ptr::null_mut();
+            if ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut s, std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let n = (0..).take_while(|&i| *s.add(i) != 0).count();
+            let dacl = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+            LocalFree(s as _);
+            Some(FileSecurity { owner, dacl, others_can_write })
+        })();
+        LocalFree(sd as _);
+        result
+    }
 }
 
 fn is_ntfs_handle(h: windows_sys::Win32::Foundation::HANDLE) -> bool {
@@ -875,6 +988,12 @@ pub fn hardlink_replace(canonical: &str, targets: &[(u32, String)], onedrive: &[
     anyhow::ensure!(is_ntfs_handle(cf.as_raw_handle()), "Hard-link deduplication requires an NTFS volume.");
     let bad_attr = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
     anyhow::ensure!(cinfo.dwFileAttributes & bad_attr == 0, "Canonical file cannot be hard-linked (encrypted, cloud, or reparse point).");
+    // Every linked name shares the kept file's owner, access list and content, so whoever can
+    // change the kept file could change all of them.
+    let me = current_user_sid().ok_or_else(|| anyhow::anyhow!("Could not read the current account."))?;
+    let csec = file_security(cf.as_raw_handle(), &me).ok_or_else(|| anyhow::anyhow!("Could not read the permissions of the copy being kept."))?;
+    anyhow::ensure!(csec.owner == me, "The copy being kept belongs to another account, so it can't be the one every copy links to.");
+    anyhow::ensure!(!csec.others_can_write, "Other accounts can change the copy being kept, so linking to it would let them change every copy.");
     let mut link_count = cinfo.nNumberOfLinks;
     let canon_size = ((cinfo.nFileSizeHigh as u64) << 32) | cinfo.nFileSizeLow as u64;
     let canon_key = FileKey { volume: cinfo.dwVolumeSerialNumber, index: ((cinfo.nFileIndexHigh as u64) << 32) | cinfo.nFileIndexLow as u64 };
@@ -920,6 +1039,17 @@ pub fn hardlink_replace(canonical: &str, targets: &[(u32, String)], onedrive: &[
         if tinfo.dwFileAttributes & (bad_attr | FILE_ATTRIBUTE_READONLY) != 0 {
             report.skipped.push((target.clone(), "Read-only, encrypted, cloud, or reparse point".into()));
             continue;
+        }
+        match file_security(tf.as_raw_handle(), &me) {
+            Some(s) if s.owner == csec.owner && s.dacl == csec.dacl => {}
+            Some(_) => {
+                report.skipped.push((target.clone(), "Has a different owner or permissions than the copy being kept".into()));
+                continue;
+            }
+            None => {
+                report.skipped.push((target.clone(), "Could not read its permissions".into()));
+                continue;
+            }
         }
         if tinfo.dwVolumeSerialNumber != canon_key.volume {
             report.skipped.push((target.clone(), "On a different volume".into()));
@@ -1319,6 +1449,25 @@ mod tests {
     }
 
     /// The swap step on real files in a temp folder this test makes and removes.
+    #[test]
+    fn file_security_reads_the_owner_and_compares_access_lists() {
+        use std::os::windows::io::AsRawHandle;
+        let dir = std::env::temp_dir().join(format!("vt-sec-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), b"x").unwrap();
+        std::fs::write(dir.join("b"), b"x").unwrap();
+        let me = current_user_sid().unwrap();
+        assert!(me.starts_with("S-1-5-"));
+        let a = file_security(std::fs::File::open(dir.join("a")).unwrap().as_raw_handle(), &me).unwrap();
+        let b = file_security(std::fs::File::open(dir.join("b")).unwrap().as_raw_handle(), &me).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // A new file in the user's temp folder is theirs, and siblings inherit one access list.
+        assert_eq!(a.owner, me);
+        assert_eq!(a, b);
+        assert!(is_hardlink_blocked("C:\\Users\\Public\\Videos\\clip.mp4", &[]));
+    }
+
     #[test]
     fn link_swap_rolls_back_when_a_file_changes_meanwhile() {
         struct Gone(std::path::PathBuf);

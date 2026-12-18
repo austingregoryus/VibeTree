@@ -1,4 +1,5 @@
 <script>
+  import Responsibility from '../Responsibility.svelte';
   // Registry entries whose program was checked and is missing. Only "broken" ones can be
   // removed, and each gets a .reg backup first. Nothing is pre-checked.
   import { SvelteSet } from 'svelte/reactivity';
@@ -221,6 +222,7 @@
             {/each}
           </ol>
           {#if selMachine}<p class="line"><Icon name="shield" size={14} />{plural(selMachine, 'entry is', 'entries are')} for everyone on this PC. Windows asks for administrator approval once, and VibeTree checks each again before removing it.</p>{/if}
+          <Responsibility />
           <div class="dlg-actions">
             <button class="btn" disabled={phase === 'running'} onclick={close}>Cancel</button>
             <button class="btn primary" disabled={phase === 'running'} onclick={run}>{phase === 'running' ? 'Removing…' : 'Back up and remove'}</button>

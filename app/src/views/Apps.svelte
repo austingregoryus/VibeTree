@@ -1,4 +1,5 @@
 <script>
+  import Responsibility from '../lib/Responsibility.svelte';
   import { onDestroy } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import Icon from '../lib/Icon.svelte';
@@ -343,6 +344,7 @@
         {#if userApps.length}<p class="note"><Icon name="info" size={14} />{plural(userApps.length, 'app')} installed just for you {userApps.length === 1 ? 'is' : 'are'} removed first, with no administrator prompt.</p>{/if}
         {#if machine}<p class="note"><Icon name="shield" size={14} />{plural(machine, 'app')} {machine === 1 ? 'is' : 'are'} installed for everyone. {#if app.env?.elevated}They are removed together{userApps.length ? ' after the first step' : ''}.{:else}{userApps.length ? 'After the first step, ' : ''}Windows asks for administrator approval once and removes them together.{/if}</p>{/if}
         {#if needs}<p class="note"><Icon name="warn" size={14} />{plural(needs, 'app')} {needs === 1 ? 'opens its' : 'open their'} own uninstaller. Inside each step those go last.</p>{/if}
+        <Responsibility />
         <div class="dlg-actions">
           <button class="btn" disabled={starting} onclick={() => (phase = 'browse')}>Cancel</button>
           <button class="btn primary" disabled={starting} onclick={start}>{starting ? 'Starting…' : 'Start uninstalling'}</button>
