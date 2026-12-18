@@ -1,8 +1,26 @@
+<p align="center">
+  <img src="docs/images/header.png" alt="VibeTree: see where your disk space went, and get it back without breaking anything" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/austingregoryus/VibeTree/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/austingregoryus/VibeTree?style=flat-square&color=4CC2FF"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-72B2A4?style=flat-square"></a>
+  <img alt="Windows 10 and 11, x64" src="https://img.shields.io/badge/Windows-10%20%7C%2011-C98A7E?style=flat-square">
+</p>
+
 # VibeTree
 
 A fast disk analyzer and cleaner for Windows. It shows what fills a drive, explains it in plain words, and helps you get the space back without deleting anything you didn't choose.
 
 Rust core, Tauri 2 shell, Svelte 5 UI. Windows 10 and 11, x64, NTFS.
+
+![The Disk view: a folder tree beside a treemap coloured by file type](docs/images/disk.png)
+
+## Download
+
+Get the installer from the [latest release](https://github.com/austingregoryus/VibeTree/releases/latest) (`VibeTree_<version>_x64-setup.exe`). It installs for all users, so it asks for administrator rights once.
+
+The installer isn't code-signed yet, so Windows SmartScreen may warn about an unknown publisher. Choose **More info**, then **Run anyway**, or build it yourself from source (see [Building](#building)).
 
 > **Status: early.** VibeTree moves files to the Recycle Bin, runs uninstallers, removes registry entries and compresses folders. Every destructive step asks first and re-checks its target, but the project is young. Keep backups, and read each confirmation before you approve it.
 
@@ -27,6 +45,21 @@ Rust core, Tauri 2 shell, Svelte 5 UI. Windows 10 and 11, x64, NTFS.
 
 **Speed**
 - A read-only view of what is using the processor, memory and disk, grouped by app, with findings that explain likely slowdowns. See [Speed view](#speed-view) below.
+
+## Screenshots
+
+These use the sample data the UI shows when it runs in a browser, so the names and sizes are made up.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/cleanup.png" alt="Cleanup: rules grouped by kind, each saying what it removes and what that costs"><br><sub><b>Cleanup.</b> Each rule says what it is, what you give up, and exactly how VibeTree removes it.</sub></td>
+    <td width="50%"><img src="docs/images/dupes.png" alt="Duplicates: groups of identical files with keep and merge choices"><br><sub><b>Duplicates.</b> Identical files grouped, with keep-newest, keep-oldest and hard-link merge.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/apps.png" alt="Apps: installed programs with size, last use and how they uninstall"><br><sub><b>Apps.</b> Size, last-used evidence and the uninstall command for every program.</sub></td>
+    <td width="50%"><img src="docs/images/speed.png" alt="Speed: processor, memory and disk use grouped by app"><br><sub><b>Speed.</b> A read-only look at what is using the processor, memory and disk.</sub></td>
+  </tr>
+</table>
 
 ## Safety model
 

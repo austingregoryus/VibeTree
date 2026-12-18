@@ -231,6 +231,14 @@ const CLEAN = [
   ['steam-web', 'apps', 'Steam web cache', 577 * MB, 'rebuildable', false, true],
 ];
 
+// Wording copied from the real rules in crates/vt-core/src/cleanup.rs: [what, cost, how].
+const CLEAN_TEXT = {
+  pnpm: ["pnpm's shared package store. Projects hard-link into it.", 'Space only comes back for packages no project still links to.', 'Empties %LOCALAPPDATA%\\pnpm\\store'],
+  uv: ['Packages and Python builds uv has cached.', 'The next uv sync downloads them again.', 'Empties %LOCALAPPDATA%\\uv\\cache'],
+  go: ["Go's build cache and module download cache.", 'The next build recompiles and downloads.', 'Empties %LOCALAPPDATA%\\go-build and ~\\go\\pkg\\mod'],
+  npm: ['Packages npm has downloaded before.', 'The next install downloads them again.', 'Empties %LOCALAPPDATA%\\npm-cache'],
+};
+
 const APPS = [
   ['Adobe Creative Cloud', 'Adobe Inc.', 9.8 * GB, 'needs', 'Win32', 410, 1],
   ['Docker Desktop', 'Docker Inc.', 6.1 * GB, 'silent', 'MSI', 3, 3],
@@ -680,9 +688,9 @@ async function run(cmd, a) {
           id,
           pack,
           name,
-          what: `Sample description of ${name}.`,
-          cost: 'Sample: the next install downloads them again.',
-          how: `Sample: empties the ${name} folder`,
+          what: CLEAN_TEXT[id]?.[0] ?? `Sample description of ${name}.`,
+          cost: CLEAN_TEXT[id]?.[1] ?? 'Sample: the next install downloads them again.',
+          how: CLEAN_TEXT[id]?.[2] ?? `Sample: empties the ${name} folder`,
           tier,
           admin,
           paths: [`C:\\Users\\alex\\AppData\\Local\\${id}`],
