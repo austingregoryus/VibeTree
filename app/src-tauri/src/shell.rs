@@ -135,7 +135,7 @@ pub fn recycle(paths: &[String]) -> anyhow::Result<()> {
     if r != 0 {
         // Partial failures still return non-zero; the caller checks each path afterwards.
         if paths.iter().all(|p| std::fs::symlink_metadata(p).is_ok()) {
-            anyhow::bail!("Windows couldn't move these to the Recycle Bin (error {r:#x}). They may be in use.");
+            anyhow::bail!("Windows couldn't remove these (error {r:#x}). They may be in use.");
         }
     }
     Ok(())

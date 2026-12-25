@@ -11,13 +11,16 @@
 </script>
 
 <script>
+  import { tick } from 'svelte';
   import Responsibility from '../Responsibility.svelte';
   import Icon from '../Icon.svelte';
   import { modal } from '../a11y.js';
   import { api, bytes, count, date, ago, duration, pct, plural, errText } from '../api.js';
   import { app, toast, toggleStage, normPath, refreshTreeAfterDelete } from '../state.svelte.js';
+  import { stageItem, whyNot, READ_ONLY } from './actions.js';
+  import { isMenuKey, onRowMenu, openAtRow } from './menu.js';
 
-  let { focus, version, selected, onselect } = $props();
+  let { focus, version, selected, onselect, onmenu } = $props();
 
   const MB = 1024 ** 2;
   const SIZES = [
@@ -43,6 +46,7 @@
       const r = await api.dupesFind(f, min, (p) => {
         if (job.running) job.running.progress = p;
       });
+      await addKeep(r);
       job.result = { ...r, version: v, minBytes: min, name: n?.name ?? '' };
     } catch (e) {
       const m = errText(e);
@@ -51,6 +55,16 @@
       job.running = null;
       job.cancelling = false;
     }
+  }
+
+  /** The search doesn't say which copies are protected; their nodes do. */
+  async function addKeep(r) {
+    const members = allGroups(r).flatMap((g) => g.members);
+    const why = new Map();
+    for (let i = 0; i < members.length; i += 4000) {
+      for (const n of await api.nodes(members.slice(i, i + 4000).map((m) => m.id)).catch(() => [])) why.set(n.id, n.keep);
+    }
+    for (const m of members) m.keep = why.get(m.id) ?? null;
   }
 
   async function cancel() {
@@ -64,8 +78,14 @@
   }
 
   // Results belong to the tree they were found in. Recycling or cleaning bumps the version too.
+  // A merge bumps it as well, but `dropMerged` has already brought the results up to date.
+  let merging = false;
   $effect(() => {
     if (job.result && job.result.version !== version) {
+      if (merging) {
+        job.result.version = version;
+        return;
+      }
       job.result = null;
       job.note = STALE;
     }
@@ -97,21 +117,37 @@
   });
   const inStagedDir = (m) => inDirIds.has(m.id);
   const covered = (m) => !!app.staged[m.id] || inDirIds.has(m.id);
+  // Folders with something staged inside them. They are no longer full copies, so they don't
+  // count as the one that stays: staging `A\x` and then the folder B would lose both x's.
+  const brokenIds = $derived.by(() => {
+    const s = new Set();
+    const paths = Object.values(app.staged).filter((x) => x.path).map((x) => normPath(x.path));
+    if (!paths.length) return s;
+    for (const g of job.result?.folder_groups ?? []) {
+      for (const m of g.members) {
+        const d = normPath(m.path) + '\\';
+        if (paths.some((p) => p.startsWith(d))) s.add(m.id);
+      }
+    }
+    return s;
+  });
+  const saved = $derived(!!app.summary?.saved);
+  const whole = (m) => !covered(m) && !brokenIds.has(m.id);
   const left = (g) => {
     let n = 0;
-    for (const m of g.members) if (!covered(m)) n++;
+    for (const m of g.members) if (whole(m)) n++;
     return n;
   };
   // At least one copy of every group stays: the last one not staged can't be.
-  const locked = (g, m, free = left(g)) => !covered(m) && free <= 1;
+  const locked = (g, m, free = left(g)) => !covered(m) && free - (whole(m) ? 1 : 0) < 1;
   // A hard link frees nothing, so it adds nothing to the staged total.
   const item = (m) => ({ ...m, alloc: m.linked ? 0 : m.alloc });
 
   function stage(g, m) {
     if (app.staged[m.id]) return toggleStage(m, m.path);
     if (inStagedDir(m)) return toast('Already included in a staged folder.');
-    if (locked(g, m)) return toast('Keep at least one copy. Unstage another copy first.');
-    toggleStage(item(m), m.path, true);
+    if (locked(g, m) && !whyNot(m)) return toast('Keep at least one copy. Unstage another copy first.');
+    stageItem(item(m), m.path);
   }
 
   let filterText = $state('');
@@ -127,7 +163,7 @@
 
   /** Stages every copy but the newest, oldest, or shortest path. Copies with other hard-link names are left alone. */
   function keepOne(g, which) {
-    const pool = g.members.filter((m) => !inStagedDir(m));
+    const pool = g.members.filter((m) => !inStagedDir(m) && !brokenIds.has(m.id));
     if (!pool.length) return null;
     const keeper = pool.reduce((a, b) => {
       if (which === 'shortest') return b.path.length < a.path.length ? b : a;
@@ -138,7 +174,7 @@
     let b = 0;
     for (const m of g.members) {
       if (m === keeper || m.linked || covered(m)) continue;
-      if (toggleStage(item(m), m.path, true) === 'staged') {
+      if (stageItem(item(m), m.path, true) === 'staged') {
         n++;
         b += m.alloc;
       }
@@ -148,7 +184,7 @@
 
   function keepGroup(g, which) {
     const r = keepOne(g, which);
-    if (!r) toast('Every copy is inside a staged folder.');
+    if (!r) toast('Every copy is in a staged folder, or has staged items inside it.');
     else if (r.n) toast(`Staged ${plural(r.n, 'copy', 'copies')} · ${bytes(r.b)}`);
     else toast('Nothing more to stage here.');
   }
@@ -167,10 +203,41 @@
     toast(n ? `Staged ${plural(n, 'extra copy', 'extra copies')} · ${bytes(b)}. The newest copy of each file stays.` : 'Nothing more to stage.', n ? 'good' : 'info');
   }
 
+  // Copies a merge replaces: not ones that are links already, nor ones that are protected.
+  const mergeable = (g) => g.members.slice(1).filter((m) => !m.linked && !m.keep);
+
+  /** Bring the results up to date after a merge, so the other groups stay. */
+  function dropMerged(g, linkedIds) {
+    const r = job.result;
+    const done = new Set(linkedIds);
+    for (const id of done) delete app.staged[id];
+    const before = g.reclaim;
+    g.members[0].linked = true;
+    for (const m of g.members) if (done.has(m.id)) m.linked = true;
+    const left = g.members.filter((m) => !m.linked);
+    // Copies that couldn't be linked are still copies.
+    g.reclaim = left.reduce((s, m) => s + m.alloc, 0);
+    if (!left.length) r.groups = r.groups.filter((x) => x !== g);
+    r.reclaim = Math.max(0, r.reclaim - (before - g.reclaim));
+  }
+
+  /** Folders that held a merged copy take less space now. */
+  async function refreshFolders() {
+    const groups = job.result?.folder_groups ?? [];
+    if (!groups.length) return;
+    const now = new Map((await api.nodes(groups.flatMap((g) => g.members.map((m) => m.id))).catch(() => [])).map((n) => [n.id, n.alloc]));
+    for (const g of groups) {
+      for (const m of g.members) m.alloc = now.get(m.id) ?? m.alloc;
+      const sizes = g.members.map((m) => m.alloc);
+      g.reclaim = sizes.reduce((s, x) => s + x, 0) - Math.max(...sizes);
+    }
+  }
+
   async function runHardlink() {
     if (!linkGroup || linking) return;
-    const canon = linkGroup.members[0];
-    const targets = linkGroup.members.slice(1).filter((m) => !m.linked);
+    const group = linkGroup;
+    const canon = group.members[0];
+    const targets = mergeable(group);
     if (!targets.length) {
       linkGroup = null;
       return;
@@ -185,7 +252,12 @@
       if (rep.linked.length) {
         const left = rep.skipped.length ? ` · ${plural(rep.skipped.length, 'copy', 'copies')} left as they were` : '';
         toast(`Hard-linked ${plural(rep.linked.length, 'copy', 'copies')} · freed ${bytes(rep.freed)}${left}`, 'good', left ? 6000 : undefined);
+        dropMerged(group, rep.linked.map(([id]) => id));
+        merging = true;
         await refreshTreeAfterDelete();
+        await tick();
+        merging = false;
+        await refreshFolders();
       } else {
         const why = rep.skipped[0]?.[1] ?? 'No copies could be hard-linked.';
         toast(why, 'warn', 6000);
@@ -193,6 +265,7 @@
     } catch (e) {
       toast(errText(e), 'bad');
     } finally {
+      merging = false;
       linking = false;
     }
   }
@@ -227,7 +300,13 @@
     document.getElementById(listId(gi))?.focus();
   }
 
+  function menuOnSelected(g) {
+    const row = activeOf(g);
+    if (row) openAtRow(document.getElementById(row), selected, onmenu);
+  }
+
   function onkey(e, g, gi) {
+    if (isMenuKey(e)) return e.preventDefault(), menuOnSelected(g);
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     const list = g.members;
     const i = list.findIndex((m) => m.id === selected);
@@ -291,9 +370,11 @@
       <span class="spacer"></span>
       {#if r.groups.length}
         <input type="search" class="dp-filter" bind:value={filterText} placeholder="Filter by path or name…" aria-label="Filter duplicate groups" />
-        <button class="btn small" onclick={stageAll} title="In every group shown, stage each copy but the newest">
-          <Icon name="tray" size={14} /><span class="al">Stage all extra copies</span>
-        </button>
+        <span title={saved ? READ_ONLY : 'In every group shown, stage each copy but the newest'}>
+          <button class="btn small" onclick={stageAll} disabled={saved} aria-label="Stage all extra copies">
+            <Icon name="tray" size={14} /><span class="al">Stage all extra copies</span>
+          </button>
+        </span>
       {/if}
       <button class="btn subtle small" onclick={() => (job.result = null)}>New search</button>
     </div>
@@ -317,22 +398,24 @@
                 <b class="num">{bytes(fg.size)}</b> · {count(fg.files)} files × {fg.members.length} <span class="muted">· frees {bytes(fg.reclaim)}</span>
               </span>
               <span class="spacer"></span>
-              <button class="link" onclick={() => keepGroup(fg, 'newest')}>Keep newest</button>
-              <button class="link" onclick={() => keepGroup(fg, 'shortest')}>Keep shortest</button>
+              {#if !saved}
+                <button class="link" onclick={() => keepGroup(fg, 'newest')}>Keep newest</button>
+                <button class="link" onclick={() => keepGroup(fg, 'shortest')}>Keep shortest</button>
+              {/if}
             </div>
-            <div id={listId(fi)} class="list" role="listbox" aria-labelledby="dp-fh-{fi}" aria-activedescendant={activeOf(fg)} tabindex="0" onkeydown={(e) => onkey(e, fg, fi)}>
+            <div id={listId(fi)} class="list" role="listbox" aria-labelledby="dp-fh-{fi}" aria-activedescendant={activeOf(fg)} tabindex="0" onkeydown={(e) => onkey(e, fg, fi)} oncontextmenu={(e) => onRowMenu(e, () => menuOnSelected(fg), onmenu)}>
               {#each fg.members as m (m.id)}
                 {@const inDir = inStagedDir(m)}
                 {@const lock = locked(fg, m, free)}
                 <!-- svelte-ignore a11y_click_events_have_key_events (the list handles keys) -->
-                <div id={rowId(m.id)} class="row" class:sel={m.id === selected} role="option" tabindex="-1" aria-selected={m.id === selected} onclick={() => onselect(m.id)}>
-                  <span class="c">
+                <div id={rowId(m.id)} data-id={m.id} class="row" class:sel={m.id === selected} role="option" tabindex="-1" aria-selected={m.id === selected} onclick={() => onselect(m.id)}>
+                  <span class="c" title={inDir ? 'Inside a staged folder' : whyNot(m) || (lock ? 'The last copy not staged stays' : undefined)}>
                     <input
                       type="checkbox"
                       class="chk"
                       tabindex="-1"
                       checked={covered(m)}
-                      disabled={inDir || lock}
+                      disabled={inDir || lock || !!whyNot(m)}
                       onclick={(e) => {
                         e.stopPropagation();
                         stage(fg, m);
@@ -367,30 +450,31 @@
               <b class="num">{bytes(g.size)}</b> × {g.members.length} <span class="muted">· frees {bytes(g.reclaim)}</span>
             </span>
             <span class="spacer"></span>
-            <button class="link" onclick={() => keepGroup(g, 'newest')} title="Stage every copy but the newest">Keep newest</button>
-            <button class="link" onclick={() => keepGroup(g, 'oldest')} title="Stage every copy but the oldest">Keep oldest</button>
-            <button class="link" onclick={() => keepGroup(g, 'shortest')} title="Stage every copy but the shortest path">Keep shortest</button>
-            {#if g.members.some((m, idx) => idx > 0 && !m.linked)}
+            {#if !saved}
+              <button class="link" onclick={() => keepGroup(g, 'newest')} title="Stage every copy but the newest">Keep newest</button>
+              <button class="link" onclick={() => keepGroup(g, 'oldest')} title="Stage every copy but the oldest">Keep oldest</button>
+              <button class="link" onclick={() => keepGroup(g, 'shortest')} title="Stage every copy but the shortest path">Keep shortest</button>
+            {/if}
+            {#if !saved && mergeable(g).length}
               <button class="link" onclick={() => (linkGroup = g)} title="Replace extra copies with NTFS hard links (keeps both paths, frees space)">Merge (hard link)</button>
             {/if}
           </div>
           {#if free === 0}
             <p class="note bad"><Icon name="warn" size={14} /><span>Every copy is staged. Unstage one to keep the file.</span></p>
           {/if}
-          <div id={listId(nFolders + gi)} class="list" role="listbox" aria-labelledby="dp-h-{gi}" aria-activedescendant={activeOf(g)} tabindex="0" onkeydown={(e) => onkey(e, g, nFolders + gi)}>
+          <div id={listId(nFolders + gi)} class="list" role="listbox" aria-labelledby="dp-h-{gi}" aria-activedescendant={activeOf(g)} tabindex="0" onkeydown={(e) => onkey(e, g, nFolders + gi)} oncontextmenu={(e) => onRowMenu(e, () => menuOnSelected(g), onmenu)}>
             {#each g.members as m (m.id)}
               {@const inDir = inStagedDir(m)}
               {@const lock = locked(g, m, free)}
               <!-- svelte-ignore a11y_click_events_have_key_events (the list handles keys) -->
-              <div id={rowId(m.id)} class="row" class:sel={m.id === selected} role="option" tabindex="-1" aria-selected={m.id === selected} onclick={() => onselect(m.id)}>
-                <span class="c">
+              <div id={rowId(m.id)} data-id={m.id} class="row" class:sel={m.id === selected} role="option" tabindex="-1" aria-selected={m.id === selected} onclick={() => onselect(m.id)}>
+                <span class="c" title={inDir ? 'Inside a staged folder' : whyNot(m) || (lock ? 'The last copy not staged stays' : undefined)}>
                   <input
                     type="checkbox"
                     class="chk"
                     tabindex="-1"
                     checked={covered(m)}
-                    disabled={inDir || lock}
-                    title={inDir ? 'Inside a staged folder' : lock ? 'The last copy not staged stays' : ''}
+                    disabled={inDir || lock || !!whyNot(m)}
                     onclick={(e) => {
                       e.stopPropagation();
                       stage(g, m);
@@ -448,7 +532,7 @@
 
 {#if linkGroup}
   {@const canon = linkGroup.members[0]}
-  {@const targets = linkGroup.members.slice(1).filter((m) => !m.linked)}
+  {@const targets = mergeable(linkGroup)}
   <div class="scrim">
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="hl-title" use:modal={{ onclose: () => (linkGroup = null), canClose: () => !linking }}>
       <h2 id="hl-title">Merge copies with NTFS hard links?</h2>
@@ -651,6 +735,10 @@
   .c {
     display: grid;
     place-items: center;
+  }
+  .chk:disabled {
+    opacity: 0.35;
+    pointer-events: none;
   }
   .name {
     display: flex;

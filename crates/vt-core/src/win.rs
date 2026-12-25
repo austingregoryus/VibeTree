@@ -70,6 +70,18 @@ pub struct Volume {
     pub free: u64,
 }
 
+/// False where Windows deletes for good instead of using the Recycle Bin: network shares, by
+/// address or by drive letter, and removable drives. Anything not known to be a fixed drive
+/// counts as having none, so the person is warned rather than surprised.
+pub fn has_recycle_bin(path: &str) -> bool {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let b = path.as_bytes();
+    if b.len() < 2 || b[1] != b':' || !b[0].is_ascii_alphabetic() {
+        return false;
+    }
+    unsafe { GetDriveTypeW(wide_nul(&format!("{}:\\", b[0] as char)).as_ptr()) == 3 }
+}
+
 pub fn volumes() -> Vec<Volume> {
     let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();
@@ -211,4 +223,15 @@ pub unsafe fn from_wide_ptr(p: *const u16) -> String {
         n += 1;
     }
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, n) })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_fixed_drives_have_a_recycle_bin() {
+        assert!(super::has_recycle_bin(&super::windows_dir()));
+        for p in [r"\\server\share\a.zip", r"\\?\UNC\server\share\a", "relative", "", "1:\\x"] {
+            assert!(!super::has_recycle_bin(p), "{p}");
+        }
+    }
 }

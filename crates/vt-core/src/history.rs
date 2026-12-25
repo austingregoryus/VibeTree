@@ -140,6 +140,12 @@ pub fn list(dir: &Path, root: &str) -> Vec<Entry> {
     v
 }
 
+/// The most recent entry of any folder.
+pub fn latest(dir: &Path) -> Option<String> {
+    let (path, ..) = files(dir).into_iter().max_by_key(|f| f.2)?;
+    Some(path.file_name()?.to_string_lossy().into_owned())
+}
+
 /// Bytes the history folder holds.
 pub fn size(dir: &Path) -> u64 {
     files(dir).iter().map(|f| f.3).sum()
@@ -357,6 +363,23 @@ mod tests {
             r.push(p, &w(name), if dir { F_DIR } else { 0 }, alloc, alloc, 0);
         }
         Tree::from_raw(r, ScanMeta { root_path: "D:\\x".into(), mode: "walk".into(), started: 100, ..Default::default() })
+    }
+
+    #[test]
+    fn latest_is_the_newest_of_any_folder() {
+        let dir = std::env::temp_dir().join(format!("vt-latest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(latest(&dir), None, "no history yet");
+        for (root, started) in [("C:\\", 100), ("D:\\x", 900), ("C:\\", 500)] {
+            let mut t = tree(&[]);
+            t.meta.root_path = root.into();
+            t.meta.started = started;
+            save(&dir, &t).unwrap();
+        }
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        let t = load(&dir, &latest(&dir).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((t.meta.root_path.as_str(), t.meta.started), ("D:\\x", 900));
     }
 
     #[test]

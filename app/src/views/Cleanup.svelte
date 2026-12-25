@@ -4,8 +4,10 @@
   import { SvelteSet, SvelteMap } from 'svelte/reactivity';
   import Icon from '../lib/Icon.svelte';
   import { api, bytes, count, ago, plural, errText, nowUnix } from '../lib/api.js';
-  import { app, toast, toggleStage, refreshTreeAfterDelete } from '../lib/state.svelte.js';
+  import { app, toast, refreshTreeAfterDelete } from '../lib/state.svelte.js';
   import { modal, rowKeys } from '../lib/a11y.js';
+  import Planner from '../lib/cleanup/Planner.svelte';
+  import { adds } from '../lib/cleanup/plan.js';
 
   const TIER = {
     rebuildable: { label: 'Rebuilds itself', cls: '', long: 'Tools recreate these on demand. They are deleted for real, not moved to the Recycle Bin.' },
@@ -14,6 +16,7 @@
     setting: { label: 'Windows setting', cls: '', long: 'Turns a Windows feature off or opens the place to shrink it. You can turn it back on later.' },
     guide: { label: 'Steps to follow', cls: '', long: "VibeTree shows the steps. You run them; nothing here runs them for you." },
   };
+  const PLAN = 'plan';
   const ART = 'projects';
   const WASTE = 'waste';
   // Packs found from the scan besides build folders: kind → how they're described.
@@ -23,7 +26,13 @@
   };
   const isSug = (p) => p in SUG;
 
+  // Lists of things to remove come only from a scan made in this session.
+  const scanned = $derived(!!app.summary && !app.summary.saved);
+
+  const noBin = $derived(!!app.summary?.no_bin); // no Recycle Bin on this drive: files go for good
+
   let data = $state(null);
+  let plan = $state(null); // see api.cleanupPlan
   let arts = $state(null);
   let sugg = $state(null); // { compress, online } from the scan
   let waste = $state(null); // { installers, archives } from the scan
@@ -32,11 +41,12 @@
   let wofAsk = $state(null); // { x, algo } waiting for the user to confirm a compression
   let loading = $state(false);
   let error = $state('');
-  let pack = $state('dev');
+  let pack = $state(PLAN);
   let focused = $state(null); // item id or art:<id>
   const checked = new SvelteSet();
   const checkedArt = new SvelteSet();
   const checkedSug = new SvelteSet(); // `${kind}:${id}`
+  const checkedFile = new SvelteSet(); // installers and archives, for the Recycle Bin
   let phase = $state('browse'); // browse | review | running | done
   const results = new SvelteMap();
 
@@ -44,7 +54,7 @@
   let artSeq = 0;
   async function loadArts() {
     const my = ++artSeq;
-    const [a, sg, wl, ss] = app.summary
+    const [a, sg, wl, ss] = scanned
       ? await Promise.all([
           api.projectArtifacts().catch(() => null),
           api.cleanupSuggestions().catch(() => null),
@@ -57,20 +67,55 @@
       sugg = sg;
       waste = wl;
       sysSpace = ss;
+      await loadPlan(my);
     }
   }
+  async function loadPlan(my) {
+    let failed = false;
+    const p = await api.cleanupPlan().catch(() => ((failed = true), null));
+    if (my !== artSeq) return;
+    plan = p;
+    planFailed = failed;
+  }
+  let planFailed = $state(false);
+
+  // Windows takes seconds to list drivers, so they join the list when they are ready.
+  let driversPending = $state(false);
+  let goal = $state(0); // what the planner was asked for
+  let measureSeq = 0;
+  async function addDrivers(my) {
+    driversPending = true;
+    const item = await api.cleanupDrivers().catch(() => null);
+    if (my !== measureSeq) return; // measured again meanwhile; that run adds its own
+    driversPending = false;
+    newDrivers = item;
+  }
+  // An open review must list exactly what it opened with, so the drivers wait until it closes.
+  let newDrivers = $state.raw(null);
+  $effect(() => {
+    const item = newDrivers;
+    if (phase !== 'browse' || !item) return;
+    untrack(() => {
+      newDrivers = null;
+      data = { ...data, items: [...data.items.filter((i) => i.id !== item.id), item].sort((a, b) => b.bytes - a.bytes) };
+      loadPlan(artSeq);
+    });
+  });
 
   async function measure() {
     loading = true;
     error = '';
     const my = ++artSeq;
+    const run = ++measureSeq;
+    plan = null; // it lists what is being measured again
+    newDrivers = null;
     try {
       const [d, a, sg, wl, ss] = await Promise.all([
         api.cleanupScan(),
-        app.summary ? api.projectArtifacts().catch(() => null) : Promise.resolve(null),
-        app.summary ? api.cleanupSuggestions().catch(() => null) : Promise.resolve(null),
-        app.summary ? api.wasteLenses().catch(() => null) : Promise.resolve(null),
-        app.summary ? api.systemSpaceAudit().catch(() => null) : Promise.resolve(null),
+        scanned ? api.projectArtifacts().catch(() => null) : Promise.resolve(null),
+        scanned ? api.cleanupSuggestions().catch(() => null) : Promise.resolve(null),
+        scanned ? api.wasteLenses().catch(() => null) : Promise.resolve(null),
+        scanned ? api.systemSpaceAudit().catch(() => null) : Promise.resolve(null),
       ]);
       data = d;
       if (my === artSeq) {
@@ -79,10 +124,14 @@
         waste = wl;
         sysSpace = ss;
       }
-      checked.clear();
-      checkedArt.clear();
-      checkedSug.clear();
-      if (pack !== ART && pack !== WASTE && !isSug(pack) && !d.items.some((i) => i.pack === pack)) pack = d.items[0]?.pack ?? 'dev';
+      clearPicks();
+      if (phase === 'review') {
+        phase = 'browse';
+        toast('The sizes were measured again, so the cleanup was cancelled. Review your selection again.', 'warn');
+      }
+      await loadPlan(artSeq);
+      addDrivers(run);
+      if (pack !== PLAN && pack !== ART && pack !== WASTE && !isSug(pack) && !d.items.some((i) => i.pack === pack)) pack = d.items[0]?.pack ?? 'dev';
     } catch (e) {
       error = errText(e);
     } finally {
@@ -90,6 +139,42 @@
     }
   }
   measure();
+
+  function clearPicks() {
+    checked.clear();
+    checkedArt.clear();
+    checkedSug.clear();
+    checkedFile.clear();
+  }
+
+  // ---------- the planner's keys ----------
+  /** The set a planner key is ticked in, and its id there. */
+  function slot(key) {
+    const m = /^(art|file|compress|online):(\d+)$/.exec(key);
+    if (!m) return [checked, key];
+    return m[1] === 'art' ? [checkedArt, +m[2]] : m[1] === 'file' ? [checkedFile, +m[2]] : [checkedSug, key];
+  }
+  const hasKey = (key) => {
+    const [set, id] = slot(key);
+    return set.has(id);
+  };
+  function toggleKey(key) {
+    const [set, id] = slot(key);
+    set.has(id) ? set.delete(id) : set.add(id);
+  }
+  /** Ticks exactly `keys` among what the planner may pick. Items under "Your call" stay as they are. */
+  function chooseKeys(keys) {
+    const want = new Set(keys);
+    for (const s of plan?.steps ?? []) {
+      if (s.level === 'yours') continue;
+      const [set, id] = slot(s.key);
+      want.has(s.key) ? set.add(id) : set.delete(id);
+    }
+  }
+  const disks = $derived.by(() => {
+    const i = data?.items.find((x) => x.id === 'virtual-disks');
+    return i && i.bytes > 0 ? { bytes: i.details.reduce((s, d) => s + d.bytes, 0) || i.bytes, n: i.details.length || i.files, reclaimable: i.details.reduce((s, d) => s + (d.reclaimable ?? 0), 0) } : null;
+  });
 
   const wofBlocked = $derived(wofBusy || phase !== 'browse' || !!app.scanning);
   async function runWof(x, algo) {
@@ -117,7 +202,8 @@
     untrack(() => {
       checkedArt.clear();
       checkedSug.clear();
-      if (focused?.startsWith?.('art:') || sugOf(focused)) focused = null;
+      checkedFile.clear();
+      if (/^(art|file|compress|online):/.test(focused ?? '')) focused = null;
       if (phase === 'review') {
         phase = 'browse';
         toast('The scan changed, so the cleanup was cancelled. Review your selection again.', 'warn');
@@ -129,6 +215,7 @@
         sugg = null;
         waste = null;
         sysSpace = null;
+        plan = null;
         loadArts();
       }
     });
@@ -143,7 +230,7 @@
     out.push({ id: ART, name: 'Project build folders', desc: 'node_modules, target, .venv, Unity Library and friends, found in your scan', bytes: arts?.reduce((s, a) => s + a.bytes, 0) ?? 0, n: arts?.length ?? 0, sel: checkedArt.size });
     const wasteCount = (waste?.installers?.length ?? 0) + (waste?.archives?.length ?? 0);
     const wasteBytes = (waste?.installers?.reduce((s, x) => s + x.bytes, 0) ?? 0) + (waste?.archives?.reduce((s, x) => s + x.bytes, 0) ?? 0);
-    out.push({ id: WASTE, name: 'Old installers & archives', desc: 'Stale Downloads/Desktop installers and likely-extracted archives, from your scan', bytes: wasteBytes, n: wasteCount, sel: 0 });
+    out.push({ id: WASTE, name: 'Old installers & archives', desc: 'Stale Downloads/Desktop installers and likely-extracted archives, from your scan', bytes: wasteBytes, n: wasteCount, sel: checkedFile.size });
     for (const [kind, d] of Object.entries(SUG)) {
       const list = sugg?.[kind] ?? [];
       // OneDrive only shows up when there is a OneDrive with something to offer.
@@ -162,9 +249,11 @@
   const items = $derived(data ? data.items.filter((i) => i.pack === pack) : []);
   const cur = $derived(packs.find((p) => p.id === pack));
   // One tab stop in the list (the focused row, else the first); arrow keys move within it.
-  const rowIds = $derived(pack === ART ? (arts ?? []).map((a) => `art:${a.id}`) : isSug(pack) ? sugList.map((x) => `${pack}:${x.id}`) : items.map((i) => i.id));
+  const wasteList = $derived([...(waste?.installers ?? []), ...(waste?.archives ?? [])]);
+  const rowIds = $derived(pack === WASTE ? wasteList.map((x) => `file:${x.id}`) : pack === ART ? (arts ?? []).map((a) => `art:${a.id}`) : isSug(pack) ? sugList.map((x) => `${pack}:${x.id}`) : items.map((i) => i.id));
   const tabId = $derived(rowIds.includes(focused) ? focused : rowIds[0]);
-  const focusItem = $derived(focused?.startsWith?.('art:') || sugOf(focused) ? null : data?.items.find((i) => i.id === focused));
+  const focusFile = $derived(focused?.startsWith?.('file:') ? wasteList.find((x) => `file:${x.id}` === focused) : null);
+  const focusItem = $derived(focused?.startsWith?.('art:') || focusFile || sugOf(focused) ? null : data?.items.find((i) => i.id === focused));
   const focusSug = $derived(sugOf(focused));
   const focusArt = $derived(focused?.startsWith?.('art:') ? arts?.find((a) => `art:${a.id}` === focused) : null);
 
@@ -173,8 +262,20 @@
   const selSug = $derived(Object.keys(SUG).flatMap((k) => (sugg?.[k] ?? []).filter((x) => checkedSug.has(`${k}:${x.id}`))));
   // A rule's size includes folders a narrower picked rule also empties; count those once.
   const selRuleBytes = $derived(selItems.reduce((s, i) => s + i.bytes - (i.overlaps ?? []).reduce((o, [id, b]) => o + (checked.has(id) ? b : 0), 0), 0));
-  const selBytes = $derived(selRuleBytes + selArts.reduce((s, a) => s + a.bytes, 0) + selSug.reduce((s, x) => s + x.bytes, 0));
-  const selCount = $derived(selItems.length + selArts.length + selSug.length);
+  const selFiles = $derived(wasteList.filter((x) => checkedFile.has(x.id)));
+  const fileBytes = $derived(selFiles.reduce((s, x) => s + x.bytes, 0));
+  // Things picked together can sit inside one another; the plan knows how much they share.
+  // Files for the Recycle Bin free nothing until it is emptied, so they are counted apart.
+  // Two rules that overlap are left to `selRuleBytes`, which knows about the small ones too.
+  const isRule = (k) => !k.includes(':');
+  const shared = $derived((plan?.steps ?? []).filter((s) => !s.key.startsWith('file:') && s.overlaps.length && hasKey(s.key)).reduce((t, s) => t + s.bytes - adds(s, (k) => !k.startsWith('file:') && !(isRule(k) && isRule(s.key)) && hasKey(k)), 0));
+  const selBytes = $derived.by(() => {
+    // Previous Windows only opens Disk Cleanup, so it frees nothing here.
+    const plain = selItems.reduce((s, i) => s + (i.id === 'windows-old' ? 0 : i.bytes), 0) + selArts.reduce((s, a) => s + a.bytes, 0) + selSug.reduce((s, x) => s + x.bytes, 0);
+    const ruleShare = selItems.reduce((s, i) => s + i.bytes, 0) - selRuleBytes;
+    return Math.max(0, plain - shared - ruleShare);
+  });
+  const selCount = $derived(selItems.length + selArts.length + selSug.length + selFiles.length);
 
   $effect(() => {
     app.cleanupStaged = { count: phase === 'done' ? 0 : selCount, bytes: phase === 'done' ? 0 : selBytes };
@@ -189,6 +290,9 @@
   }
   function toggleArt(id) {
     checkedArt.has(id) ? checkedArt.delete(id) : checkedArt.add(id);
+  }
+  function toggleFile(id) {
+    checkedFile.has(id) ? checkedFile.delete(id) : checkedFile.add(id);
   }
   function suggested() {
     for (const i of items) if (i.suggested && i.bytes > 0 && !i.guide) checked.add(i.id);
@@ -206,12 +310,15 @@
   }
   const runnable = $derived(items.filter((i) => !i.guide));
   const allInPack = $derived(
-    pack === ART ? (arts?.length ?? 0) > 0 && checkedArt.size === arts.length : isSug(pack) ? sugList.length > 0 && sugList.every((x) => checkedSug.has(`${pack}:${x.id}`)) : runnable.length > 0 && runnable.every((i) => checked.has(i.id)),
+    pack === WASTE ? wasteList.length > 0 && checkedFile.size === wasteList.length : pack === ART ? (arts?.length ?? 0) > 0 && checkedArt.size === arts.length : isSug(pack) ? sugList.length > 0 && sugList.every((x) => checkedSug.has(`${pack}:${x.id}`)) : runnable.length > 0 && runnable.every((i) => checked.has(i.id)),
   );
   function toggleAll() {
     if (isSug(pack)) {
       if (!sugList.length) return;
       for (const x of sugList) allInPack ? checkedSug.delete(`${pack}:${x.id}`) : checkedSug.add(`${pack}:${x.id}`);
+    } else if (pack === WASTE) {
+      const all = allInPack;
+      for (const x of wasteList) all ? checkedFile.delete(x.id) : checkedFile.add(x.id);
     } else if (pack === ART) {
       if (!arts?.length) return;
       if (allInPack) checkedArt.clear();
@@ -239,6 +346,7 @@
     const ids = selItems.map((i) => i.id);
     const artifacts = selArts.map((a) => ({ id: a.id, path: a.path }));
     const extras = selSug.map((x) => ({ kind: x.kind, id: x.id, path: x.path }));
+    const files = selFiles.map((x) => ({ id: x.id, path: x.path }));
     phase = 'running';
     results.clear();
     runInfo.clear();
@@ -257,9 +365,26 @@
       runInfo.set(`${x.kind}:${x.id}`, { label: `${x.kind === 'compress' ? 'Compress' : 'Online only'} · ${x.name}`, expected: x.kind === 'compress' ? x.bytes : 0 });
       results.set(`${x.kind}:${x.id}`, { state: 'queued' });
     }
+    for (const x of selFiles) {
+      runInfo.set(`file:${x.id}`, { label: noBin ? x.name : `Recycle Bin · ${x.name}`, expected: 0 });
+      results.set(`file:${x.id}`, { state: 'queued' });
+    }
     try {
-      const out = await api.cleanupRun(ids, artifacts, extras, (r) => results.set(r.id, r));
-      for (const r of out) results.set(r.id, r);
+      if (ids.length || artifacts.length || extras.length) {
+        const out = await api.cleanupRun(ids, artifacts, extras, (r) => results.set(r.id, r));
+        for (const r of out) results.set(r.id, r);
+      }
+      // After the rules, so emptying the Recycle Bin doesn't take these with it.
+      if (files.length) {
+        for (const x of files) results.set(`file:${x.id}`, { state: 'running' });
+        const r = await api.recycle(files, noBin);
+        const why = new Map(r.refused ?? []);
+        const moved = new Set(r.removed ?? []);
+        for (const x of files) {
+          results.set(`file:${x.id}`, moved.has(x.id) ? { state: 'done', freed: noBin ? x.bytes : 0, detail: noBin ? 'Deleted for good.' : 'In the Recycle Bin. Empty it to get the space back.' } : { state: 'failed', detail: why.get(x.path) ?? r.error ?? "Windows couldn't move it." });
+          if (moved.has(x.id)) delete app.staged[x.id];
+        }
+      }
     } catch (e) {
       runError = errText(e);
       toast(runError, 'bad');
@@ -273,6 +398,8 @@
     }
   }
 
+  const binned = $derived(noBin ? 0 : [...results].filter(([id, r]) => id.startsWith('file:') && r.state === 'done').length);
+  const doneTitle = $derived(!freed && binned ? `Moved ${plural(binned, 'file')} to the Recycle Bin` : `Freed ${bytes(freed)}`);
   const unknownCount = $derived([...results.values()].filter((r) => r.state === 'unknown').length);
 
   function finish() {
@@ -294,11 +421,15 @@
       <h2>Cleanup</h2>
       <button class="btn subtle icon" onclick={measure} disabled={loading || phase === 'running'} aria-label="Measure again" title="Measure again"><Icon name="refresh" size={15} /></button>
     </div>
+    <button class="pack plan" class:on={pack === PLAN} onclick={() => ((pack = PLAN), (focused = null))}>
+      <span class="pn">Free up space</span>
+      <span class="pd muted">Say how much, see what could go</span>
+    </button>
     {#each packs as p (p.id)}
       <button class="pack" class:on={pack === p.id} onclick={() => ((pack = p.id), (focused = null))}>
         <span class="pn">{p.name}</span>
-        <span class="num pb">{(p.id === ART || p.id === WASTE || isSug(p.id)) && !app.summary ? '' : `${p.id === 'compress' && p.bytes ? '~' : ''}${bytes(p.bytes)}`}</span>
-        <span class="pd muted">{(p.id === ART || p.id === WASTE || isSug(p.id)) && !app.summary ? 'Scan a drive to find these' : p.sel ? `${p.sel} of ${plural(p.n, 'item')} selected` : plural(p.n, 'item')}</span>
+        <span class="num pb">{(p.id === ART || p.id === WASTE || isSug(p.id)) && !scanned ? '' : `${p.id === 'compress' && p.bytes ? '~' : ''}${bytes(p.bytes)}`}</span>
+        <span class="pd muted">{(p.id === ART || p.id === WASTE || isSug(p.id)) && !scanned ? 'Scan a drive to find these' : p.sel ? `${p.sel} of ${plural(p.n, 'item')} selected` : plural(p.n, 'item')}</span>
       </button>
     {/each}
     {#if sysSpace && sysSpace.volume_total > 0}
@@ -325,6 +456,8 @@
   <section class="main">
     {#if error}
       <div class="error"><Icon name="warn" size={16} />{error}</div>
+    {:else if pack === PLAN}
+      <Planner bind:goal {plan} loading={loading || (!plan && !!data && !planFailed)} has={hasKey} toggle={toggleKey} choose={chooseKeys} {focused} onfocus={(k) => (focused = k)} {disks} ondisks={() => ((pack = 'windows'), (focused = 'virtual-disks'))} />
     {:else if !data}
       <div class="skeleton">
         {#each Array(7) as _}<div class="sk"></div>{/each}
@@ -338,16 +471,16 @@
         <div class="mh-actions">
           {#if pack === ART}
             <button class="btn small" onclick={() => staleArts(90)} disabled={!arts?.length}>Select untouched 3+ months</button>
-          {:else if isSug(pack)}
+          {:else if isSug(pack) || pack === WASTE}
             <span></span>
-          {:else}
+          {:else if items.some((i) => i.suggested && i.bytes > 0 && !i.guide)}
             <button class="btn small" onclick={suggested}>Select suggested</button>
           {/if}
         </div>
       </header>
 
       <div class="thead" class:art={pack === ART || pack === WASTE || isSug(pack)}>
-        <span><input type="checkbox" class="chk" checked={allInPack} disabled={pack === WASTE || (pack === ART ? !arts?.length : isSug(pack) ? !sugList.length : !runnable.length)} onchange={toggleAll} aria-label="Select all in {cur?.name}" /></span>
+        <span><input type="checkbox" class="chk" checked={allInPack} disabled={(pack === WASTE ? !wasteList.length : pack === ART ? !arts?.length : isSug(pack) ? !sugList.length : !runnable.length)} onchange={toggleAll} aria-label="Select all in {cur?.name}" /></span>
         {#if pack === ART}
           <span>Project</span><span class="c-opt">Last change</span><span class="r">Size</span>
         {:else if pack === WASTE}
@@ -361,17 +494,19 @@
 
       <div class="rows" role="grid" aria-label={cur?.name}>
         {#if pack === WASTE}
-          {#if !app.summary}
+          {#if !scanned}
             <p class="empty muted">Old installers and extracted archives are found from a scan. Scan a drive in Disk first.</p>
           {:else if !(waste?.installers?.length || waste?.archives?.length)}
             <p class="empty muted">No stale installers or likely-extracted archives found in this scan.</p>
           {:else}
-            {#each waste.installers as x (x.id)}
-              <div class="row art" role="row">
-                <span role="gridcell"><input type="checkbox" class="chk" checked={!!app.staged[x.id]} onclick={(e) => { e.stopPropagation(); if (toggleStage({ id: x.id, name: x.name, alloc: x.bytes, dir: false }, x.path) === 'covered') e.currentTarget.checked = false; }} aria-label="Stage {x.name} for Recycle Bin" /></span>
+            {#each wasteList as x (x.id)}
+              {@const rid = `file:${x.id}`}
+              <!-- svelte-ignore a11y_click_events_have_key_events (rowKeys handles keys) -->
+              <div class="row art" class:on={focused === rid} data-row={rid} role="row" aria-selected={checkedFile.has(x.id)} tabindex={tabId === rid ? 0 : -1} onclick={() => (focused = rid)} onfocus={() => (focused = rid)} onkeydown={(e) => rowKeys(e, { toggle: () => toggleFile(x.id), open: () => (focused = rid), move: (id) => (focused = id) })}>
+                <span role="gridcell"><input type="checkbox" class="chk" tabindex="-1" checked={checkedFile.has(x.id)} onclick={(e) => (e.stopPropagation(), toggleFile(x.id))} aria-label="Select {x.name}" /></span>
                 <span class="nm" role="gridcell">
                   <b>{x.name}</b>
-                  <span class="badge">{x.kind === 'installer' ? 'Installer' : 'Archive'}</span>
+                  <span class="badge">{x.folder_name ? `Looks unpacked in ${x.folder_name}` : x.kind === 'installer' ? 'Installer' : 'Archive'}</span>
                   {#if x.installed_app}<span class="badge">Installed: {x.installed_app}</span>{/if}
                   <span class="sub muted num">{x.path}</span>
                 </span>
@@ -379,21 +514,9 @@
                 <span role="gridcell" class="num r">{bytes(x.bytes)}</span>
               </div>
             {/each}
-            {#each waste.archives as x (x.id)}
-              <div class="row art" role="row">
-                <span role="gridcell"><input type="checkbox" class="chk" checked={!!app.staged[x.id]} onclick={(e) => { e.stopPropagation(); if (toggleStage({ id: x.id, name: x.name, alloc: x.bytes, dir: false }, x.path) === 'covered') e.currentTarget.checked = false; }} aria-label="Stage {x.name} for Recycle Bin" /></span>
-                <span class="nm" role="gridcell">
-                  <b>{x.name}</b>
-                  <span class="badge">Likely extracted beside {x.folder_name}/ ({bytes(x.folder_bytes)})</span>
-                  <span class="sub muted num">{x.path} · verify before deleting</span>
-                </span>
-                <span role="gridcell" class="muted c-opt">{ago(x.mtime)}</span>
-                <span role="gridcell" class="num r">{bytes(x.bytes)}</span>
-              </div>
-            {/each}
           {/if}
         {:else if pack === ART}
-          {#if !app.summary}
+          {#if !scanned}
             <p class="empty muted">Build folders are found from a scan. Scan a drive in Disk first.</p>
           {:else if !arts?.length}
             <p class="empty muted">No build folders in this scan.</p>
@@ -413,7 +536,7 @@
             {/each}
           {/if}
         {:else if isSug(pack)}
-          {#if !app.summary}
+          {#if !scanned}
             <p class="empty muted">These are found from a scan. Scan a drive in Disk first.</p>
           {:else if !sugList.length}
             <p class="empty muted">{pack === 'compress' ? 'No folder in this scan is old and big enough to be worth compressing.' : 'No OneDrive folder in this scan keeps old files on this disk.'}</p>
@@ -444,19 +567,23 @@
                 <span class="sub muted">{i.what}</span>
               </span>
               <span role="gridcell" class="num r muted c-opt">{i.files ? count(i.files) : ''}</span>
-              <span role="gridcell" class="num r" title={i.estimate ? "Windows' usual size for this, not a measurement" : undefined}>{i.bytes ? `${i.estimate ? '~' : ''}${bytes(i.bytes)}` : '—'}</span>
+              <span role="gridcell" class="num r" title={i.estimate ? 'An estimate, not a measurement' : undefined}>{i.bytes ? `${i.estimate ? '~' : ''}${bytes(i.bytes)}` : '—'}</span>
             </div>
           {:else}
-            <p class="empty muted">Nothing to clean here.</p>
+            {#if !(pack === 'system' && driversPending)}<p class="empty muted">Nothing to clean here.</p>{/if}
           {/each}
+          {#if pack === 'system' && driversPending}<p class="empty muted small" role="status">Asking Windows about old driver versions…</p>{/if}
         {/if}
       </div>
     {/if}
 
     <footer class="bar" class:show={selCount > 0} inert={!(selCount > 0)}>
-      <span><b class="num">{bytes(selBytes)}</b> <span class="muted">from {plural(selCount, 'item')}</span></span>
+      <span>
+        {#if selCount > selFiles.length}<b class="num">{bytes(selBytes)}</b> <span class="muted">from {plural(selCount - selFiles.length, 'item')}</span>{/if}
+        {#if selFiles.length}<span class="muted">{selCount > selFiles.length ? ' + ' : ''}{bytes(fileBytes)} {noBin ? 'of files, deleted for good' : 'to the Recycle Bin'}</span>{/if}
+      </span>
       <span class="spacer"></span>
-      <button class="btn subtle" onclick={() => (checked.clear(), checkedArt.clear(), checkedSug.clear())}>Clear</button>
+      <button class="btn subtle" onclick={clearPicks}>Clear</button>
       <button class="btn primary" onclick={() => (phase = 'review')}>Review and clean</button>
     </footer>
   </section>
@@ -483,7 +610,7 @@
       {#if focusItem.details.length}
         <div class="details">
           {#each focusItem.details as d}
-            <div class="det"><span>{d.label}</span><span class="num muted">{bytes(d.bytes)}</span><span class="num muted note">{d.note}</span></div>
+            <div class="det"><span>{d.label}</span><span class="num muted">{bytes(d.bytes)}</span><span class="num muted note">{d.note}</span>{#if d.reclaimable != null}<span class="note come">{d.reclaimable >= 100e6 ? `About ${bytes(d.reclaimable)} can come back` : 'Nothing worth shrinking'}</span>{/if}</div>
           {/each}
         </div>
       {/if}
@@ -522,6 +649,19 @@
           <button class="btn small" disabled={wofBlocked} onclick={() => (wofAsk = { x: focusSug, algo: 'lzx' })} title="Higher ratio, slower. Best for cold folders and older games.">Compress (maximum)</button>
         </div>
       {/if}
+    {:else if focusFile}
+      <h4>{focusFile.name}</h4>
+      <dl>
+        <dt>File</dt>
+        <dd class="num">{focusFile.path}</dd>
+        <dt>Why it is listed</dt>
+        <dd>{focusFile.folder_name ? `A folder named ${focusFile.folder_name} (${bytes(focusFile.folder_bytes)}) sits beside it, so it looks unpacked already. Check that it is before removing the archive.` : focusFile.installed_app ? `${focusFile.installed_app} is installed, so its installer has done its job.` : 'An installer or disk image that has not changed in a month.'}</dd>
+        <dt>How VibeTree removes it</dt>
+        <dd>{noBin ? 'Deletes it for good: this drive has no Recycle Bin.' : 'Moves it to the Recycle Bin. The space comes back when you empty the bin.'}</dd>
+        <dt>Last change</dt>
+        <dd>{ago(focusFile.mtime)}</dd>
+      </dl>
+      <button class="btn small" onclick={() => api.revealPath(focusFile.path).catch((e) => toast(errText(e), 'bad'))}><Icon name="open" size={14} />Show in Explorer</button>
     {:else if focusArt}
       <h4>{focusArt.project} · {focusArt.kind}</h4>
       <dl>
@@ -530,7 +670,7 @@
         <dt>Project last changed</dt>
         <dd>{ago(focusArt.touched)} (not counting {focusArt.kind})</dd>
         <dt>To get it back</dt>
-        <dd>Run <code>{focusArt.rebuild}</code> in the project folder.</dd>
+        <dd>{#if /^[A-Z]/.test(focusArt.rebuild)}{focusArt.rebuild}.{:else if focusArt.rebuild}Run <code>{focusArt.rebuild}</code> in the project folder.{:else}By hand.{/if}</dd>
         {#if focusArt.caution}
           <dt>Note</dt>
           <dd class="warn">{focusArt.caution}</dd>
@@ -569,7 +709,7 @@
   <div class="scrim">
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="clean-title" use:modal={{ onclose: closeDialog, canClose: () => phase !== 'running' }}>
       {#if phase === 'review'}
-        <h2 id="clean-title">Clean {bytes(selBytes)}?</h2>
+        <h2 id="clean-title">{selBytes ? `Clean ${bytes(selBytes)}?` : selFiles.length < selCount ? `Clean ${plural(selCount, 'item')}?` : noBin ? `Delete ${plural(selFiles.length, 'file')} for good?` : `Move ${plural(selFiles.length, 'file')} to the Recycle Bin?`}</h2>
         <div class="groups">
           {#each Object.entries(groups) as [tier, list]}
             {#if list.length}
@@ -595,6 +735,16 @@
               <div class="gh"><span class="badge">Build folders</span><span class="num">{bytes(selArts.reduce((s, a) => s + a.bytes, 0))}</span></div>
               <p class="muted">Deleted for real. Each project rebuilds its folder with its own command (npm install, cargo build…).</p>
               <div class="gl">{selArts.map((a) => `${a.project}/${a.kind}`).join(' · ')}</div>
+              {#if selArts.some((a) => !a.rebuild)}
+                <p class="note warn"><Icon name="warn" size={14} /><span>No command brings these back, because nothing lists the packages in them: {selArts.filter((a) => !a.rebuild).map((a) => `${a.project}/${a.kind}`).join(' · ')}</span></p>
+              {/if}
+            </div>
+          {/if}
+          {#if selFiles.length}
+            <div class="grp">
+              <div class="gh"><span class="badge">{noBin ? 'Permanent' : 'Recycle Bin'}</span><span class="num">{bytes(fileBytes)}</span></div>
+              <p class="muted">{noBin ? "This drive has no Recycle Bin, so these files are deleted for good. You can't get them back." : 'Moved to the Recycle Bin, so you can still get them back. The space returns when you empty it.'}</p>
+              <div class="gl">{selFiles.map((x) => x.name).join(' · ')}</div>
             </div>
           {/if}
         </div>
@@ -607,7 +757,7 @@
           <button class="btn primary" onclick={run}>Clean {plural(selCount, 'item')}</button>
         </div>
       {:else}
-        <h2 id="clean-title">{phase === 'running' ? 'Cleaning…' : `Freed ${bytes(freed)}`}</h2>
+        <h2 id="clean-title">{phase === 'running' ? 'Cleaning…' : doneTitle}</h2>
         {#if phase === 'done' && (runError || unknownCount)}
           <p class="note warn" role="alert">
             <Icon name="warn" size={14} />
@@ -624,7 +774,7 @@
                 {runInfo.get(id)?.label ?? id}
                 {#if r.detail}<span class="muted rd">{r.detail}</span>{/if}
               </span>
-              <span class="num r" class:muted={r.state === 'queued' || r.state === 'running'}>{r.state === 'done' && id.startsWith('online:') ? 'Frees later' : r.state === 'done' ? bytes(r.freed ?? 0) : r.state === 'queued' || r.state === 'running' ? bytes(runInfo.get(id)?.expected) : r.freed > 0 ? bytes(r.freed) : ''}</span>
+              <span class="num r" class:muted={r.state === 'queued' || r.state === 'running'}>{r.state === 'done' && id.startsWith('file:') ? (noBin ? 'Deleted' : 'Moved') : r.state === 'done' && id.startsWith('online:') ? 'Frees later' : r.state === 'done' ? bytes(r.freed ?? 0) : r.state === 'queued' || r.state === 'running' ? bytes(runInfo.get(id)?.expected) : r.freed > 0 ? bytes(r.freed) : ''}</span>
             </div>
           {/each}
         </div>
@@ -696,6 +846,9 @@
     height: 16px;
     border-radius: 2px;
     background: var(--accent);
+  }
+  .pack.plan {
+    margin-bottom: 8px;
   }
   .pn {
     font-weight: 600;
@@ -927,6 +1080,7 @@
     background: var(--sel);
   }
   .details {
+    flex: none; /* it scrolls, so the column would squash it to nothing */
     width: 100%;
     display: grid;
     max-height: 260px;
@@ -959,6 +1113,10 @@
   }
   .note {
     font-size: 11px;
+  }
+  .come {
+    grid-column: 1 / -1;
+    color: var(--good);
   }
   .scrim {
     position: absolute;

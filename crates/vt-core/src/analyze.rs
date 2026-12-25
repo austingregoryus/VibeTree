@@ -100,9 +100,15 @@ pub fn age_bucket(mtime: i64, now: i64) -> u8 {
 
 pub const AGE_NAMES: [&str; 6] = ["This week", "This month", "Last 3 months", "This year", "1–2 years", "Over 2 years"];
 
+fn cat_number<S: serde::Serializer>(c: &Cat, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_u8(*c as u8)
+}
+
 #[derive(serde::Serialize, Clone)]
 pub struct ExtStat {
     pub ext: String,
+    /// As its number, like everywhere else the UI gets one.
+    #[serde(serialize_with = "cat_number")]
     pub cat: Cat,
     pub bytes: u64,
     pub files: u64,
@@ -263,6 +269,15 @@ fn archive_stem(name: &str) -> Option<&str> {
     None
 }
 
+/// Files that are probably done with: old installers in Downloads and on the Desktop, and
+/// archives unpacked beside themselves. An archive that is both is only in the second list.
+pub fn waste(t: &Tree, installed_names: &[String], now: i64) -> (Vec<StaleInstaller>, Vec<ArchivePair>) {
+    let archives = extracted_archives(t, 10 << 20);
+    let mut installers = stale_installers(t, installed_names, now, 30, 5 << 20);
+    installers.retain(|i| !archives.iter().any(|a| a.id == i.id));
+    (installers, archives)
+}
+
 /// Likely extracted archives: `<name>.(zip|7z|rar|tar.gz|...)` sitting beside a `<name>/`
 /// folder of comparable or larger size. Pruned O(1) per directory.
 pub fn extracted_archives(t: &Tree, min_bytes: u64) -> Vec<ArchivePair> {
@@ -379,6 +394,26 @@ mod tests {
         let found = extracted_archives(&t, 100 * mb);
         assert_eq!(found.len(), 1, "{}", found.len());
         assert_eq!(found[0].folder_name, "game");
+    }
+
+    #[test]
+    fn an_old_unpacked_download_is_listed_once() {
+        use crate::model::{RawTree, ScanMeta, NONE};
+        use windows_sys::Win32::UI::Shell::FOLDERID_Downloads;
+        let Some(dir) = crate::win::known_folder(&FOLDERID_Downloads) else { return };
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let mb = 1u64 << 20;
+        let mut r = RawTree::default();
+        r.push(NONE, &w(&dir), F_DIR, 0, 0, 0);
+        r.push(0, &w("game.zip"), 0, 0, 200 * mb, 1);
+        r.push(0, &w("other.zip"), 0, 0, 50 * mb, 1);
+        let folder = r.push(0, &w("game"), F_DIR, 0, 0, 0);
+        r.push(folder, &w("data.bin"), 0, 0, 300 * mb, 1);
+        let t = Tree::from_raw(r, ScanMeta { root_path: dir, ..Default::default() });
+        let now = 100 * 86_400;
+        assert_eq!(stale_installers(&t, &[], now, 30, 5 * mb).len(), 2);
+        let (installers, archives) = waste(&t, &[], now);
+        assert_eq!((installers.len(), archives.len()), (1, 1));
     }
 
     /// Counts heap allocations per thread, so tests running in parallel don't interfere.

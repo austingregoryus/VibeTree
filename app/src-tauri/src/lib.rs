@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, Response};
 use tauri::State;
 use vt_core::model::{F_GONE, NONE};
-use vt_core::{analyze, mft, snapshot, treemap, walk, win, Progress, Tree};
+use vt_core::{analyze, mft, protect, snapshot, treemap, walk, win, Progress, Tree};
 
 #[derive(Default)]
 pub struct Inner {
@@ -27,10 +27,16 @@ pub struct Inner {
     /// Bumped whenever `tree` is replaced, so work that dropped the lock can tell its
     /// node ids now point into a different tree.
     pub gen: AtomicU64,
+    /// Where the tree came from: a [`LIVE`] scan, a [`FILE`] the user opened, or the [`RECENT`]
+    /// scan reopened from the history. The last two may describe another day or another PC, so
+    /// nothing is removed or changed on the strength of them.
+    source: AtomicU8,
     progress: Mutex<Option<Arc<Progress>>>,
     scanning: AtomicBool,
     recycling: AtomicBool,
     pub cleaning: AtomicBool,
+    /// The last cleanup scan's rules, for the planner to reuse instead of measuring again.
+    pub rules: Mutex<Option<Vec<vt_core::cleanup::Item>>>,
     pub apps: uninstall::AppsState,
     perf: perf::PerfState,
     grew: grew_cmds::GrewState,
@@ -40,13 +46,50 @@ pub struct Inner {
 
 pub type Shared = Arc<Inner>;
 
+/// [`Inner::source`]: scanned in this session.
+pub const LIVE: u8 = 0;
+/// [`Inner::source`]: a snapshot file the user opened.
+pub const FILE: u8 = 1;
+/// [`Inner::source`]: the newest history entry, which leaves out small files and folders.
+pub const RECENT: u8 = 2;
+
 impl Inner {
-    pub fn set_tree(&self, t: Tree) -> Res<()> {
+    /// `source`: [`LIVE`], [`FILE`] or [`RECENT`].
+    pub fn set_tree(&self, t: Tree, source: u8) -> Res<()> {
         let mut g = self.tree.write().map_err(err)?;
         *g = Some(t);
+        self.source.store(source, Release);
         self.gen.fetch_add(1, Release);
         Ok(())
     }
+}
+
+pub const SAVED: &str = "This is a saved scan, so VibeTree only shows it. Scan again to remove or change anything.";
+
+/// Refuses work that changes files when the tree is a scan opened from a file.
+pub fn live(s: &Shared) -> Res<()> {
+    if s.source.load(Acquire) == LIVE {
+        Ok(())
+    } else {
+        Err(SAVED.into())
+    }
+}
+
+/// The tree if it was scanned in this session. Sizes and lists of things to remove are never
+/// taken from an older one.
+pub fn live_tree<'a>(g: &'a Option<Tree>, s: &Shared) -> Option<&'a Tree> {
+    g.as_ref().filter(|_| s.source.load(Acquire) == LIVE)
+}
+
+/// Runs `f` with the tree if it was scanned in this session. Without one the lock is released
+/// first: `f` then measures the disk, and a scan that finishes meanwhile must not wait for it.
+pub fn with_live_tree<T>(s: &Shared, f: impl FnOnce(Option<&Tree>) -> T) -> Res<T> {
+    let g = s.tree.read().map_err(err)?;
+    if live_tree(&g, s).is_none() {
+        drop(g);
+        return Ok(f(None));
+    }
+    Ok(f(live_tree(&g, s)))
 }
 
 /// True only when `p` definitely does not exist on disk (`NotFound`). Permission errors,
@@ -106,6 +149,8 @@ pub struct NodeDto {
     parent: Option<u32>,
     /// File category for colour (255 for folders).
     cat: u8,
+    /// Why it can't be moved to the Recycle Bin, for Windows' own files and folders.
+    keep: Option<&'static str>,
 }
 
 fn node_dto(t: &Tree, i: u32) -> NodeDto {
@@ -122,6 +167,7 @@ fn node_dto(t: &Tree, i: u32) -> NodeDto {
         kids: t.children(i).filter(|&c| t.flags(c) & F_GONE == 0).count() as u32,
         parent: Some(t.parent(i)).filter(|&p| p != NONE),
         cat: if dir { 255 } else { analyze::category_of(t, i) as u8 },
+        keep: protect::refusal(&t.path(i)),
     }
 }
 
@@ -170,10 +216,20 @@ struct SummaryDto {
     root: NodeDto,
     meta: vt_core::ScanMeta,
     nodes: usize,
+    /// `file` or `recent` when this isn't a scan from this session, so the UI can say how old
+    /// it is and offer a new scan instead of actions.
+    saved: Option<&'static str>,
+    /// Removing something from here deletes it for good: the drive has no Recycle Bin.
+    no_bin: bool,
 }
 
-fn summary(t: &Tree) -> SummaryDto {
-    SummaryDto { root: node_dto(t, 0), meta: t.meta.clone(), nodes: t.len() }
+fn summary(t: &Tree, source: u8) -> SummaryDto {
+    let saved = match source {
+        LIVE => None,
+        RECENT => Some("recent"),
+        _ => Some("file"),
+    };
+    SummaryDto { root: node_dto(t, 0), meta: t.meta.clone(), nodes: t.len(), saved, no_bin: !win::has_recycle_bin(&t.meta.root_path) }
 }
 
 const PHASES: [&str; 4] = ["walk", "approve", "table", "build"];
@@ -260,10 +316,10 @@ fn do_scan(shared: &Shared, target: &str, fast: bool, ch: Channel<ProgressDto>) 
         }
         msg
     })?;
-    let s = summary(&tree);
+    let s = summary(&tree, LIVE);
     applog::info(format!("{what} {} entries, {:.1} GB allocated, {secs:.1} s ({})", s.nodes, s.root.alloc as f64 / 1e9, s.meta.mode));
     grew_cmds::remember(&tree);
-    shared.set_tree(tree)?;
+    shared.set_tree(tree, LIVE)?;
     Ok(s)
 }
 
@@ -331,7 +387,7 @@ fn cancel_scan(state: State<'_, Shared>) {
 #[tauri::command]
 async fn current(state: State<'_, Shared>) -> Res<Option<SummaryDto>> {
     let shared = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || Ok(with_tree(&shared, summary).ok())).await.map_err(err)?
+    tauri::async_runtime::spawn_blocking(move || Ok(with_tree(&shared, |t| summary(t, shared.source.load(Acquire))).ok())).await.map_err(err)?
 }
 
 // ---------- browsing ----------
@@ -463,6 +519,8 @@ struct RecycleDto {
     removed: Vec<u32>,
     freed: u64,
     failed: Vec<String>,
+    /// The failed paths VibeTree itself refused, each with the reason.
+    refused: Vec<(String, &'static str)>,
     /// Set when Windows' delete was cancelled or failed partway. The other fields still
     /// describe what actually happened on disk.
     error: Option<String>,
@@ -470,20 +528,33 @@ struct RecycleDto {
 
 /// Moves items to the Recycle Bin. Windows asks before deleting anything too big for the bin.
 /// Items whose id no longer names the path the UI showed are refused, and an item inside
-/// another chosen folder is left to its folder.
+/// another chosen folder is left to its folder. Windows' own files and folders are refused
+/// (see [`protect::refusal`]).
 #[tauri::command]
-async fn recycle(state: State<'_, Shared>, items: Vec<IdPath>) -> Res<RecycleDto> {
+async fn recycle(state: State<'_, Shared>, items: Vec<IdPath>, permanent: bool) -> Res<RecycleDto> {
     let shared = state.inner().clone();
     let busy = Busy::claim(&shared, |i| &i.recycling).ok_or("Already moving items to the Recycle Bin.")?;
     tauri::async_runtime::spawn_blocking(move || {
         let _busy = busy;
-        let mut out = RecycleDto { removed: vec![], freed: 0, failed: vec![], error: None };
+        live(&shared)?;
+        let mut out = RecycleDto { removed: vec![], freed: 0, failed: vec![], refused: vec![], error: None };
         let (gen, chosen): (u64, Vec<IdPath>) = with_tree(&shared, |t| {
             let gen = shared.gen.load(Acquire);
             let (ok, stale): (Vec<IdPath>, Vec<IdPath>) = items.into_iter().partition(|x| x.id != 0 && (x.id as usize) < t.len() && !t.is_gone(x.id) && t.path(x.id).eq_ignore_ascii_case(&x.path));
             out.failed.extend(stale.into_iter().map(|x| x.path));
             (gen, ok)
         })?;
+        let (chosen, kept): (Vec<IdPath>, Vec<IdPath>) = chosen.into_iter().partition(|x| protect::refusal(&x.path).is_none());
+        for x in kept {
+            out.refused.extend(protect::refusal(&x.path).map(|why| (x.path.clone(), why)));
+            out.failed.push(x.path);
+        }
+        // The page must have said so first; otherwise the bin was promised and nothing is touched.
+        let (chosen, no_bin): (Vec<IdPath>, Vec<IdPath>) = chosen.into_iter().partition(|x| permanent || win::has_recycle_bin(&x.path));
+        for x in no_bin {
+            out.refused.push((x.path.clone(), "This drive has no Recycle Bin, so removing it would delete it for good"));
+            out.failed.push(x.path);
+        }
         let top = outermost(chosen);
         let paths: Vec<String> = top.iter().map(|x| x.path.clone()).collect();
         if let Err(e) = shell::recycle(&paths) {
@@ -547,11 +618,12 @@ struct WasteLensesDto {
 async fn waste_lenses(state: State<'_, Shared>) -> Res<WasteLensesDto> {
     let shared = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        live(&shared)?;
         let now = win::now_unix();
         let installed = shared.apps.cached_names();
-        with_tree(&shared, |t| WasteLensesDto {
-            installers: analyze::stale_installers(t, &installed, now, 30, 5 << 20),
-            archives: analyze::extracted_archives(t, 10 << 20),
+        with_tree(&shared, |t| {
+            let (installers, archives) = analyze::waste(t, &installed, now);
+            WasteLensesDto { installers, archives }
         })
     })
     .await
@@ -617,9 +689,31 @@ async fn open_snapshot(state: State<'_, Shared>, path: String) -> Res<SummaryDto
     let shared = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let t = snapshot::load(std::path::Path::new(&path)).map_err(|e| format!("{e:#}"))?;
-        let s = summary(&t);
-        shared.set_tree(t)?;
+        let s = summary(&t, FILE);
+        shared.set_tree(t, FILE)?;
         Ok(s)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Shows the last finished scan again when the app starts, from the history. `None` when
+/// there is none, or when a scan is already loaded or running.
+#[tauri::command]
+async fn reopen_last(state: State<'_, Shared>) -> Res<Option<SummaryDto>> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let idle = |s: &Shared| -> Res<bool> { Ok(!s.scanning.load(Acquire) && s.tree.read().map_err(err)?.is_none()) };
+        if !idle(&shared)? {
+            return Ok(None);
+        }
+        let Some(t) = grew_cmds::last() else { return Ok(None) };
+        if !idle(&shared)? {
+            return Ok(None);
+        }
+        let s = summary(&t, RECENT);
+        shared.set_tree(t, RECENT)?;
+        Ok(Some(s))
     })
     .await
     .map_err(err)?
@@ -661,6 +755,7 @@ pub fn run() {
             system_space_audit,
             save_snapshot,
             open_snapshot,
+            reopen_last,
             grew_cmds::history_list,
             grew_cmds::grew_select,
             grew_cmds::grew_rows,
@@ -670,6 +765,8 @@ pub fn run() {
             dupe_cmds::dupes_cancel,
             dupe_cmds::dupes_hardlink,
             cleanup_cmds::cleanup_scan,
+            cleanup_cmds::cleanup_drivers,
+            cleanup_cmds::cleanup_plan,
             cleanup_cmds::cleanup_run,
             cleanup_cmds::project_artifacts,
             cleanup_cmds::cleanup_suggestions,

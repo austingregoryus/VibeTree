@@ -234,6 +234,7 @@ pub async fn dupes_hardlink(state: State<'_, Shared>, canonical: crate::IdPath, 
     let busy = Busy::claim(&shared, |i| &i.dupes.running).ok_or("Already working on duplicates.")?;
     tauri::async_runtime::spawn_blocking(move || {
         let _busy = busy;
+        crate::live(&shared)?;
         let (gen, valid_targets): (u64, Vec<(u32, String)>) = with_tree(&shared, |t| {
             let gen = shared.gen.load(std::sync::atomic::Ordering::Acquire);
             if canonical.id == 0 || (canonical.id as usize) >= t.len() || t.is_gone(canonical.id) || !t.path(canonical.id).eq_ignore_ascii_case(&canonical.path) {
@@ -246,8 +247,14 @@ pub async fn dupes_hardlink(state: State<'_, Shared>, canonical: crate::IdPath, 
                 .collect();
             Ok((gen, valid))
         })??;
+        // The kept file too: a program's or Windows' own file must not start changing with a copy.
+        if let Some(why) = vt_core::protect::refusal(&canonical.path) {
+            return Err(format!("{}: {why}.", canonical.path));
+        }
+        let (valid_targets, kept): (Vec<_>, Vec<_>) = valid_targets.into_iter().partition(|(_, p)| vt_core::protect::refusal(p).is_none());
         let onedrive = vt_core::cleanup::onedrive_roots();
-        let rep = dupes::hardlink_replace(&canonical.path, &valid_targets, &onedrive).map_err(err)?;
+        let mut rep = dupes::hardlink_replace(&canonical.path, &valid_targets, &onedrive).map_err(err)?;
+        rep.skipped.extend(kept.into_iter().filter_map(|(_, p)| vt_core::protect::refusal(&p).map(|why| (p, why.to_string()))));
         if !rep.linked.is_empty() {
             if let Ok(mut g) = shared.tree.write() {
                 if let Some(t) = g.as_mut().filter(|_| shared.gen.load(std::sync::atomic::Ordering::Acquire) == gen) {

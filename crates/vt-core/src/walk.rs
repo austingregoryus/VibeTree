@@ -84,6 +84,9 @@ struct Entry {
     size: u64,
     alloc: u64,
     mtime: i64,
+    /// The latest of its creation, write and change times. Unpacking and copying keep a file's
+    /// old write time, so only this says how long it has been here.
+    newest: i64,
 }
 
 #[derive(Default)]
@@ -310,7 +313,10 @@ fn list_handle(h: &Handle, path: Option<&[u16]>, chunk: &mut Chunk) -> Listed {
                     break;
                 }
                 let next = u32::from_le_bytes(rec[0..4].try_into().unwrap()) as usize;
-                let mtime = i64::from_le_bytes(rec[24..32].try_into().unwrap());
+                let time = |at: usize| i64::from_le_bytes(rec[at..at + 8].try_into().unwrap());
+                // CreationTime, LastAccessTime (not used), LastWriteTime, ChangeTime.
+                let mtime = time(24);
+                let newest = time(8).max(mtime).max(time(32));
                 let size = i64::from_le_bytes(rec[40..48].try_into().unwrap()).max(0) as u64;
                 let alloc = i64::from_le_bytes(rec[48..56].try_into().unwrap()).max(0) as u64;
                 let attrs = u32::from_le_bytes(rec[56..60].try_into().unwrap());
@@ -329,7 +335,7 @@ fn list_handle(h: &Handle, path: Option<&[u16]>, chunk: &mut Chunk) -> Listed {
                         if !is_dot(name) {
                             let flags = entry_flags(attrs, tag);
                             let (size, alloc) = if flags & F_DIR != 0 { (0, 0) } else { (size, alloc) };
-                            push(chunk, name, flags, size, alloc, filetime_to_unix(mtime));
+                            push(chunk, name, flags, size, alloc, filetime_to_unix(mtime), filetime_to_unix(newest));
                         }
                     }
                 }
@@ -345,8 +351,8 @@ fn list_handle(h: &Handle, path: Option<&[u16]>, chunk: &mut Chunk) -> Listed {
     })
 }
 
-/// Allocated bytes and file count under `path`. With `cutoff > 0`, only files last
-/// written before that Unix time count. Never follows junctions or symlinks.
+/// Allocated bytes and file count under `path`. With `cutoff > 0`, only files that were
+/// neither added nor changed since that Unix time count. Never follows junctions or symlinks.
 pub fn measure(path: &str, cutoff: i64) -> (u64, u64) {
     fn rec(p: Vec<u16>, cutoff: i64, depth: u32) -> (u64, u64) {
         let mut c = Chunk::default();
@@ -360,7 +366,7 @@ pub fn measure(path: &str, cutoff: i64) -> (u64, u64) {
                 if e.flags & F_REPARSE == 0 {
                     subs.push(join(&p, &c.names[e.name_off as usize..(e.name_off + e.name_len) as usize]));
                 }
-            } else if cutoff <= 0 || e.mtime < cutoff {
+            } else if cutoff <= 0 || e.newest < cutoff {
                 b += e.alloc;
                 n += 1;
             }
@@ -387,7 +393,7 @@ pub struct DeleteReport {
 }
 
 /// Deletes what is inside `path` (not `path` itself). With `cutoff > 0`, only files
-/// last written before it. Files in use are skipped, not forced.
+/// and folders neither added nor changed since then. Files in use are skipped, not forced.
 ///
 /// Links are never followed:
 /// - `path` itself must not be a junction or symlink.
@@ -474,8 +480,11 @@ fn rec(h: &Handle, p: &[u16], cutoff: i64, strict: bool, depth: u32, r: &mut Del
             match link_state(&ch) {
                 Some((true, false)) => {
                     rec(&ch, &join(p, name), cutoff, strict, depth + 1, r);
-                    // Only succeeds once empty, which is exactly what we want.
-                    mark_deleted(&ch, strict);
+                    // Only succeeds once empty, which is exactly what we want. A folder made or
+                    // filled recently stays: a program may be about to use it.
+                    if cutoff <= 0 || e.newest < cutoff {
+                        mark_deleted(&ch, strict);
+                    }
                 }
                 // A link: the handle is the link itself, so this removes only the link.
                 Some((true, true)) => {
@@ -487,12 +496,12 @@ fn rec(h: &Handle, p: &[u16], cutoff: i64, strict: bool, depth: u32, r: &mut Del
                 }
                 _ => r.skipped += 1,
             }
-        } else if cutoff <= 0 || e.mtime < cutoff {
+        } else if cutoff <= 0 || e.newest < cutoff {
             // The age is checked again on the file actually opened, in case it was replaced.
             // A file with other hard-link names keeps its data, so it frees nothing.
             let done = open_at(h, name, false).and_then(|f| {
-                let (mtime, links) = basic_of(&f)?;
-                ((cutoff <= 0 || mtime < cutoff) && mark_deleted(&f, strict)).then_some(links)
+                let (newest, links) = basic_of(&f)?;
+                ((cutoff <= 0 || newest < cutoff) && mark_deleted(&f, strict)).then_some(links)
             });
             match done {
                 Some(links) => {
@@ -548,7 +557,7 @@ fn open_at(parent: &Handle, name: &[u16], dir: bool) -> Option<Handle> {
     }
 }
 
-/// Last write time of an open file, as Unix seconds, and how many hard-link names it has.
+/// The latest of an open file's creation, write and change times, as Unix seconds, and how many hard-link names it has.
 fn basic_of(h: &Handle) -> Option<(i64, u32)> {
     use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, FileStandardInfo, FILE_BASIC_INFO, FILE_STANDARD_INFO};
     let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
@@ -557,7 +566,7 @@ fn basic_of(h: &Handle) -> Option<(i64, u32)> {
         GetFileInformationByHandleEx(h.0, FileBasicInfo, (&mut info as *mut FILE_BASIC_INFO).cast(), std::mem::size_of::<FILE_BASIC_INFO>() as u32) != 0
             && GetFileInformationByHandleEx(h.0, FileStandardInfo, (&mut std_info as *mut FILE_STANDARD_INFO).cast(), std::mem::size_of::<FILE_STANDARD_INFO>() as u32) != 0
     };
-    ok.then(|| (filetime_to_unix(info.LastWriteTime), std_info.NumberOfLinks))
+    ok.then(|| (filetime_to_unix(info.CreationTime.max(info.LastWriteTime).max(info.ChangeTime)), std_info.NumberOfLinks))
 }
 
 /// Marks an open file or folder for deletion when its handle closes. A folder that isn't
@@ -591,10 +600,10 @@ impl FromWidePath for std::ffi::OsString {
     }
 }
 
-fn push(chunk: &mut Chunk, name: &[u16], flags: u16, size: u64, alloc: u64, mtime: i64) {
+fn push(chunk: &mut Chunk, name: &[u16], flags: u16, size: u64, alloc: u64, mtime: i64, newest: i64) {
     let name_off = chunk.names.len() as u32;
     chunk.names.extend_from_slice(name);
-    chunk.entries.push(Entry { name_off, name_len: name.len() as u32, flags, size, alloc, mtime });
+    chunk.entries.push(Entry { name_off, name_len: name.len() as u32, flags, size, alloc, mtime, newest });
 }
 
 /// Fallback for shares without `FileIdExtdDirectoryInfo`. No allocation size: logical size is used.
@@ -613,9 +622,10 @@ fn list_dir_find(path: &[u16], chunk: &mut Chunk) -> Listed {
             // For reparse points, dwReserved0 holds the tag.
             let flags = entry_flags(fd.dwFileAttributes, fd.dwReserved0);
             let size = if flags & F_DIR != 0 { 0 } else { ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64 };
-            let ft = ((fd.ftLastWriteTime.dwHighDateTime as i64) << 32) | fd.ftLastWriteTime.dwLowDateTime as i64;
+            let time = |t: windows_sys::Win32::Foundation::FILETIME| ((t.dwHighDateTime as i64) << 32) | t.dwLowDateTime as i64;
+            let ft = time(fd.ftLastWriteTime);
             let alloc = if flags & F_CLOUD != 0 { 0 } else { size };
-            push(chunk, name, flags, size, alloc, filetime_to_unix(ft));
+            push(chunk, name, flags, size, alloc, filetime_to_unix(ft), filetime_to_unix(ft.max(time(fd.ftCreationTime))));
         }
         if unsafe { FindNextFileW(h, &mut fd) } == 0 {
             break;
@@ -715,6 +725,24 @@ mod tests {
         assert_eq!((r.deleted, r.skipped), (1, 0));
         assert!(std::fs::read_dir(&base).unwrap().next().is_none());
         std::fs::remove_dir(&base).unwrap();
+    }
+
+    #[test]
+    fn unpacked_files_with_old_dates_count_as_new() {
+        let base = std::env::temp_dir().join(format!("vt-del-unpacked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("empty")).unwrap();
+        // What an installer does: writes a file, then gives it the date from the archive.
+        let f = std::fs::File::create(base.join("setup.dll")).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 86400)).unwrap();
+        drop(f);
+        let p = base.to_str().unwrap();
+        let cutoff = now_unix() - 86400;
+        assert_eq!(measure(p, cutoff).1, 0);
+        let r = delete_contents(p, cutoff, false).unwrap();
+        assert_eq!((r.deleted, r.skipped), (0, 0));
+        assert!(base.join("setup.dll").exists() && base.join("empty").exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

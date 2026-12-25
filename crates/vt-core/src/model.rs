@@ -89,9 +89,33 @@ pub struct Tree {
     files: Vec<u32>,
     mtime: Vec<i64>,
     flags: Vec<u16>,
+    /// What [`Tree::main_kind`] has worked out: 0 for not yet, otherwise the kind plus two (1 for none).
+    kinds: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
 }
 
 impl Tree {
+    /// The file category (see `analyze::Cat`) that takes the most space under folder `i`, 255
+    /// when nothing there takes any. Walks the folder the first time and remembers the answer.
+    pub fn main_kind(&self, i: u32) -> u8 {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        let slot = &self.kinds.get_or_init(|| (0..self.len()).map(|_| AtomicU8::new(0)).collect())[i as usize];
+        let known = slot.load(Relaxed);
+        if known != 0 {
+            return known.wrapping_sub(2);
+        }
+        let mut sums = [0u64; crate::analyze::CAT_NAMES.len()];
+        self.walk(i, |c| {
+            if !self.is_dir(c) {
+                sums[crate::analyze::category_of(self, c) as usize] += self.alloc(c);
+            }
+        });
+        // The first of equals, so the answer doesn't depend on order.
+        let (kind, most) = sums.iter().enumerate().rev().max_by_key(|&(_, b)| b).unwrap_or((0, &0));
+        let kind = if *most == 0 { 255 } else { kind as u8 };
+        slot.store(kind.wrapping_add(2), Relaxed);
+        kind
+    }
+
     /// Builds the arena. Nodes unreachable from node 0 (orphans, cycles) are dropped.
     pub fn from_raw(raw: RawTree, meta: ScanMeta) -> Tree {
         let n = raw.nodes.len();
@@ -176,6 +200,7 @@ impl Tree {
             files: Vec::with_capacity(reach),
             mtime: Vec::with_capacity(reach),
             flags: Vec::with_capacity(reach),
+            kinds: Default::default(),
         };
         let name_of = |i: u32| {
             let nd = &nodes[i as usize];
@@ -527,7 +552,7 @@ impl Tree {
             anyhow::ensure!(parent[range].iter().all(|&p| p as usize == i), "child range disagrees with parent");
         }
         anyhow::ensure!(kids == n as u64 - 1, "child ranges don't cover the tree");
-        Ok(Tree { meta, names, name_off, name_len, parent, first_child, n_children, size, alloc, files, mtime, flags })
+        Ok(Tree { meta, names, name_off, name_len, parent, first_child, n_children, size, alloc, files, mtime, flags, kinds: Default::default() })
     }
 }
 

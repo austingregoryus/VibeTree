@@ -59,11 +59,10 @@ pub async fn leftovers_scan(state: State<'_, Shared>) -> Result<LeftoversDto, St
         let installed = apps::list(None, now).0;
         let running = running_programs();
         let startup = startup_programs();
-        let items = {
-            let g = shared.tree.read().map_err(err)?;
-            let cx = leftovers::Context { tree: g.as_ref(), apps: &installed, running: &running, startup: &startup, now };
+        let items = crate::with_live_tree(&shared, |tree| {
+            let cx = leftovers::Context { tree, apps: &installed, running: &running, startup: &startup, now };
             leftovers::scan(&leftovers::roots(), &cx)
-        };
+        })?;
         applog::info(format!(
             "leftovers: {} found ({} in your folders), {:.2} GB, {:.1} s",
             items.len(),

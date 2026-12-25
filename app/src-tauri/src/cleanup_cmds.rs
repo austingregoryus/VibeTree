@@ -12,7 +12,7 @@ use tauri::ipc::Channel;
 use tauri::State;
 use vt_core::cleanup::{self, Action, Artifact, Item, Pack, PACKS};
 use vt_core::model::{F_COMPRESSED, F_GONE, F_LINK_ALIAS, F_WOF};
-use vt_core::{walk, win, Tree};
+use vt_core::{plan, walk, win, Tree};
 
 use crate::{elevate, err, helper, Busy, IdPath, Shared};
 
@@ -28,9 +28,58 @@ pub struct ScanDto {
 pub async fn cleanup_scan(state: State<'_, Shared>) -> Result<ScanDto, String> {
     let shared = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let g = shared.tree.read().map_err(err)?;
-        let items = cleanup::scan(g.as_ref(), win::now_unix());
+        let items = crate::with_live_tree(&shared, |t| cleanup::scan_without_drivers(t, win::now_unix()))?;
+        *shared.rules.lock().map_err(err)? = Some(items.clone());
         Ok(ScanDto { packs: PACKS.to_vec(), items, elevated: win::is_elevated() })
+    })
+    .await
+    .map_err(err)?
+}
+
+/// The old drivers, which [`cleanup_scan`] leaves out because Windows takes seconds to list them.
+#[tauri::command]
+pub async fn cleanup_drivers(state: State<'_, Shared>) -> Result<Option<Item>, String> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let item = cleanup::drivers_item(win::now_unix());
+        if let Some(rules) = shared.rules.lock().map_err(err)?.as_mut() {
+            rules.retain(|i| i.id != "drivers");
+            rules.extend(item.clone());
+        }
+        Ok(item)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[derive(Serialize)]
+pub struct PlanDto {
+    /// `C:`: the scanned drive, or the Windows one without a scan.
+    drive: String,
+    total: u64,
+    /// Free now, not when it was scanned.
+    free: u64,
+    /// The lists that come from a scan are in it.
+    scanned: bool,
+    steps: Vec<plan::Step>,
+}
+
+/// Everything that could give space back on one drive, least regret first. Uses the sizes of
+/// the last [`cleanup_scan`]; `None` until there was one, because measuring here would hold the
+/// tree while it works.
+#[tauri::command]
+pub async fn cleanup_plan(state: State<'_, Shared>) -> Result<Option<PlanDto>, String> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let installed = shared.apps.cached_names();
+        let now = win::now_unix();
+        let Some(items) = shared.rules.lock().map_err(err)?.clone() else { return Ok(None) };
+        let g = shared.tree.read().map_err(err)?;
+        let tree = crate::live_tree(&g, &shared).filter(|t| t.meta.root_path.as_bytes().get(1) == Some(&b':'));
+        let drive = tree.map_or_else(win::windows_dir, |t| t.meta.root_path.clone()).get(..2).unwrap_or("C:").to_uppercase();
+        let steps = plan::gather(&drive, tree, &items, &installed, now);
+        let (total, free) = win::disk_space(&format!("{drive}\\")).unwrap_or((0, 0));
+        Ok(Some(PlanDto { drive, total, free, scanned: tree.is_some(), steps }))
     })
     .await
     .map_err(err)?
@@ -41,7 +90,7 @@ pub async fn project_artifacts(state: State<'_, Shared>) -> Result<Vec<Artifact>
     let shared = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let g = shared.tree.read().map_err(err)?;
-        Ok(g.as_ref().map(cleanup::project_artifacts).unwrap_or_default())
+        Ok(crate::live_tree(&g, &shared).map(cleanup::project_artifacts).unwrap_or_default())
     })
     .await
     .map_err(err)?
@@ -118,7 +167,13 @@ pub async fn cleanup_run(state: State<'_, Shared>, ids: Vec<String>, artifacts: 
         for a in &artifacts {
             let id = format!("art:{}", a.id);
             let _ = on_item.send(RunResult { id: id.clone(), state: "running".into(), ..Default::default() });
-            let r = if elevated { skipped(&id, ELEVATED.into()) } else { remove_artifact(&shared, a) };
+            let r = if elevated {
+                skipped(&id, ELEVATED.into())
+            } else if let Err(e) = crate::live(&shared) {
+                skipped(&id, e)
+            } else {
+                remove_artifact(&shared, a)
+            };
             emit(r, &mut out);
         }
         for x in extras.iter().flatten() {
@@ -126,6 +181,8 @@ pub async fn cleanup_run(state: State<'_, Shared>, ids: Vec<String>, artifacts: 
             let _ = on_item.send(RunResult { id: id.clone(), state: "running".into(), ..Default::default() });
             let r = if elevated {
                 skipped(&id, ELEVATED.into())
+            } else if let Err(e) = crate::live(&shared) {
+                skipped(&id, e)
             } else {
                 match x.kind.as_str() {
                     "compress" => compress(&shared, &id, x),
@@ -197,7 +254,8 @@ fn plural(n: u64, w: &str) -> String {
 }
 
 /// Deletes a project build folder, after checking again that the id still names the folder
-/// the user chose and that it is still a build folder the scan would offer (not a link).
+/// the user chose and that it is still a build folder the scan would offer (not a link), both
+/// in the scan and on disk.
 fn remove_artifact(shared: &Shared, a: &IdPath) -> RunResult {
     let id = format!("art:{}", a.id);
     let ok = shared.tree.read().map_err(err).and_then(|g| {
@@ -210,6 +268,9 @@ fn remove_artifact(shared: &Shared, a: &IdPath) -> RunResult {
         Ok(g) => g,
         Err(e) => return skipped(&id, e),
     };
+    if let Err(e) = cleanup::confirm_artifact_on_disk(&a.path) {
+        return skipped(&id, e.into());
+    }
     let rep = match walk::delete_tree(&a.path) {
         Ok(r) => r,
         Err(e) => return skipped(&id, format!("{e:#}")),
@@ -286,7 +347,7 @@ pub async fn cleanup_suggestions(state: State<'_, Shared>) -> Result<Suggestions
     tauri::async_runtime::spawn_blocking(move || {
         let g = shared.tree.read().map_err(err)?;
         let now = win::now_unix();
-        Ok(match g.as_ref() {
+        Ok(match crate::live_tree(&g, &shared) {
             Some(t) => SuggestionsDto { compress: cleanup::compress_candidates(t, now), online: cleanup::onedrive_candidates(t, now) },
             None => SuggestionsDto { compress: vec![], online: vec![] },
         })
@@ -426,6 +487,9 @@ fn compress_tree(dir: &std::path::Path, depth: u32, cluster: u64, n: &mut Compre
         } else if a & LEAVE != 0 {
             // Not this file's data to rewrite here.
         } else if a & COMPRESSED != 0 || !cleanup::compressible_file(&e.file_name().to_string_lossy(), m.len().div_ceil(cluster) * cluster, cluster) {
+            n.skipped += 1;
+        } else if wof_backed(&p) {
+            // Already packed more tightly than NTFS compression can; setting that would unpack it.
             n.skipped += 1;
         } else if set_compression(&p, false) {
             n.done += 1;
@@ -641,6 +705,7 @@ pub async fn wof_compress_folder(state: State<'_, Shared>, item: IdPath, algo: S
     let busy = Busy::claim(&shared, |i| &i.cleaning).ok_or("Cleanup is already running.")?;
     tauri::async_runtime::spawn_blocking(move || {
         let _busy = busy;
+        crate::live(&shared)?;
         let gen = shared.tree.read().map_err(err).and_then(|g| {
             let gen = shared.gen.load(std::sync::atomic::Ordering::Acquire);
             let t = g.as_ref().ok_or("Nothing scanned")?;
@@ -677,6 +742,7 @@ pub async fn uncompress_folder(state: State<'_, Shared>, item: IdPath) -> Result
     let busy = Busy::claim(&shared, |i| &i.cleaning).ok_or("Cleanup is already running.")?;
     tauri::async_runtime::spawn_blocking(move || {
         let _busy = busy;
+        crate::live(&shared)?;
         let (gen, full) = shared.tree.read().map_err(err).and_then(|g| {
             let gen = shared.gen.load(std::sync::atomic::Ordering::Acquire);
             let t = g.as_ref().ok_or("Nothing scanned")?;
@@ -999,17 +1065,18 @@ mod tests {
             std::fs::write(u.join(f), &big).unwrap();
         }
         std::fs::write(u.join("tiny.txt"), "a").unwrap();
-        for f in ["big.txt", "packed.zip"] {
+        for f in ["big.txt", "packed.zip", "wof.txt"] {
             std::fs::write(c.join(f), &big).unwrap();
         }
         std::fs::write(c.join("tiny.txt"), "a").unwrap();
-        let set = set_wof_file(&u.join("wof.txt"), WOF_XPRESS8K) && set_compression(&u.join("ntfs.txt"), false);
+        let set = set_wof_file(&u.join("wof.txt"), WOF_XPRESS8K) && set_compression(&u.join("ntfs.txt"), false) && set_wof_file(&c.join("wof.txt"), WOF_XPRESS8K);
         let detected = (wof_backed(&u.join("wof.txt")), wof_backed(&u.join("plain.txt")));
         let mut n = Compressed::default();
         uncompress_tree(&u, 0, &mut n);
         let after = (wof_backed(&u.join("wof.txt")), compressed(&u.join("ntfs.txt")), compressed(&u.join("plain.txt")));
         let mut k = Compressed::default();
         compress_tree(&c, 0, 4096, &mut k);
+        let kept = wof_backed(&c.join("wof.txt")) && !compressed(&c.join("wof.txt"));
         let packed = (compressed(&c.join("big.txt")), compressed(&c.join("packed.zip")), compressed(&c.join("tiny.txt")));
         let _ = std::fs::remove_dir_all(&base);
         assert!(set, "couldn't compress the test files");
@@ -1018,6 +1085,7 @@ mod tests {
         assert_eq!((n.done, n.skipped, n.failed), (2, 2, 0), "only the two compressed files are touched");
         assert_eq!(n.changed.len(), 2);
         assert_eq!(packed, (true, false, false));
-        assert_eq!((k.done, k.skipped, k.failed), (1, 2, 0), "tiny and already-compressed formats are skipped");
+        assert!(kept, "a WOF-compressed file stays as it was");
+        assert_eq!((k.done, k.skipped, k.failed), (1, 3, 0), "tiny, already-compressed formats and WOF files are skipped");
     }
 }

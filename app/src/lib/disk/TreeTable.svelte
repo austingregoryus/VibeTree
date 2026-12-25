@@ -5,12 +5,15 @@
   import { SvelteSet } from 'svelte/reactivity';
   import Icon from '../Icon.svelte';
   import { api, bytes, count, pct, ago, date, F } from '../api.js';
-  import { app, toggleStage } from '../state.svelte.js';
+  import { app } from '../state.svelte.js';
+  import { stageItem, whyNot, countsKnown } from './actions.js';
+  import { isMenuKey, onRowMenu, openAtRow } from './menu.js';
 
-  let { focus, version, selected, onselect, onzoom } = $props();
+  // `shown` is false while another tab is in front: this one stays mounted so it keeps what is open.
+  let { focus, version, selected, shown = true, onselect, onzoom, onmenu } = $props();
 
   const ROW = 28;
-  const kids = new Map(); // id → { items, total }
+  const kids = new Map(); // id → { items, total, by, sorted }
   let tickN = $state(0); // bumped when `kids` changes
   const open = new SvelteSet();
   let scroller;
@@ -37,18 +40,74 @@
 
   // Reset when focus or the tree changes.
   let lastKey = '';
+  let lastTree = -1;
   $effect(() => {
-    const key = `${focus}:${version}`;
+    const tree = app.treeId;
+    const key = `${tree}:${focus}:${version}`;
     if (key === lastKey) return;
-    const sameFocus = lastKey.startsWith(`${focus}:`);
+    const sameFocus = lastKey.startsWith(`${tree}:${focus}:`);
     lastKey = key;
     const gen = ++loadGen;
     kids.clear();
     if (!sameFocus) untrack(() => open.clear());
     tickN++;
-    load(focus, 400, gen);
-    for (const id of untrack(() => [...open])) load(id, 400, gen);
+    const limit = untrack(pageSize);
+    const first = load(focus, limit, gen);
+    for (const id of untrack(() => [...open])) load(id, limit, gen);
+    if (tree !== lastTree) {
+      lastTree = tree;
+      first.then(() => expandLargest(gen));
+    }
   });
+
+  /** A tree seen for the first time opens along its biggest folders, so the answer is on screen. */
+  async function expandLargest(gen) {
+    let id = focus;
+    for (let level = 0; level < 2 && gen === loadGen; level++) {
+      const big = kids.get(id)?.items.find((n) => n.dir && n.kids);
+      if (!big) return;
+      open.add(big.id);
+      if (!kids.has(big.id) && !(await load(big.id, pageSize(), gen))) return;
+      id = big.id;
+    }
+  }
+
+  // Sorting. Rust sends the largest items first, so any other order needs more than the first page.
+  const COLS = {
+    name: { label: 'Name', up: 'A to Z', down: 'Z to A', first: 1 },
+    alloc: { label: 'Size on disk', up: 'smallest first', down: 'largest first', first: -1 },
+    files: { label: 'Files', up: 'fewest first', down: 'most first', first: -1 },
+    mtime: { label: 'Changed', up: 'oldest first', down: 'newest first', first: -1 },
+  };
+  let sortBy = $state('alloc');
+  let sortDir = $state(-1);
+  const bySize = $derived(sortBy === 'alloc' && sortDir === -1);
+  const pageSize = () => (bySize ? 400 : 5000);
+  const names = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+  function sorted(k) {
+    if (bySize) return k.items;
+    const by = `${sortBy}${sortDir}`;
+    if (k.by !== by) {
+      const cmp = sortBy === 'name' ? (a, b) => names.compare(a.name, b.name) : (a, b) => a[sortBy] - b[sortBy];
+      k.sorted = [...k.items].sort((a, b) => sortDir * cmp(a, b));
+      k.by = by;
+    }
+    return k.sorted;
+  }
+
+  async function sortOn(key) {
+    if (sortBy === key) sortDir = -sortDir;
+    else {
+      sortBy = key;
+      sortDir = COLS[key].first;
+    }
+    for (const [id, k] of kids) if (k.total > k.items.length && k.items.length < pageSize()) load(id, pageSize());
+    await tick();
+    const i = rows.findIndex((r) => r.kind === 'node' && r.n.id === selected);
+    if (i >= 0) scrollInto(i);
+    else scroller.scrollTop = 0;
+  }
 
   const rows = $derived.by(() => {
     void tickN;
@@ -59,7 +118,7 @@
         if (depth === 0) out.push({ kind: 'loading', depth });
         return;
       }
-      for (const n of k.items) {
+      for (const n of sorted(k)) {
         out.push({ kind: 'node', n, depth, parentAlloc });
         if (n.dir && open.has(n.id)) {
           if (kids.has(n.id)) walk(n.id, depth + 1, n.alloc);
@@ -101,26 +160,31 @@
     if (open.has(n.id)) open.delete(n.id);
     else {
       open.add(n.id);
-      if (!kids.has(n.id)) load(n.id);
+      if (!kids.has(n.id)) load(n.id, pageSize());
     }
   }
 
   // Reveal the selection when it was picked elsewhere (map, search, top files).
+  let revealed = null;
   $effect(() => {
     const id = selected;
-    if (id == null) return;
-    untrack(() => reveal(id));
+    if (!shown) return;
+    // Back from another tab: the same place, unless something else was picked there.
+    untrack(() => (scroller.scrollTop = scrollTop));
+    if (id === revealed) return;
+    revealed = id;
+    if (id != null) untrack(() => reveal(id));
   });
 
   async function reveal(id) {
     const idx = rows.findIndex((r) => r.kind === 'node' && r.n.id === id);
     if (idx >= 0) return scrollInto(idx);
-    const chain = await api.ancestors(id);
+    const chain = await api.ancestors(id).catch(() => []);
     const at = chain.findIndex((a) => a.id === focus);
     if (at < 0) return;
     for (const a of chain.slice(at + 1, -1)) {
       if (!open.has(a.id)) open.add(a.id);
-      if (!kids.has(a.id)) await load(a.id);
+      if (!kids.has(a.id)) await load(a.id, pageSize());
     }
     // Make sure the item itself is listed (it may be past the first 400 of a big folder).
     const parent = chain[chain.length - 2];
@@ -142,11 +206,20 @@
   }
 
   async function stage(n, el = null) {
-    const res = toggleStage(n, await path(n));
-    if (el && res === 'covered') el.checked = false;
+    const res = stageItem(n, await path(n));
+    if (el && res !== 'staged') el.checked = false;
+  }
+
+  async function menuOnSelected() {
+    if (selected == null) return;
+    await reveal(selected);
+    await tick();
+    openAtRow(document.getElementById(rowId(selected)), selected, onmenu);
   }
 
   function onkey(e) {
+    if (isMenuKey(e)) return e.preventDefault(), menuOnSelected();
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
     const nodes = rows.filter((r) => r.kind === 'node');
     const i = nodes.findIndex((r) => r.n.id === selected);
     const cur = nodes[i]?.n;
@@ -205,23 +278,25 @@
 </script>
 
 <div class="table">
-  <div class="thead" role="row">
+  <div class="thead" class:nofiles={!countsKnown()} role="group" aria-label="Sort folders and files">
     <span></span>
-    <span>Name</span>
+    {@render head('name', '')}
     <span class="r">% of parent</span>
-    <span class="r">Size on disk</span>
-    <span class="r c-files">Files</span>
-    <span class="r c-chg">Changed</span>
+    {@render head('alloc', 'r')}
+    {@render head('files', 'r c-files')}
+    {@render head('mtime', 'r c-chg')}
   </div>
   <div
     class="scroller"
+    class:nofiles={!countsKnown()}
     bind:this={scroller}
-    onscroll={() => (scrollTop = scroller.scrollTop)}
+    onscroll={() => shown && (scrollTop = scroller.scrollTop)}
     tabindex="0"
     role="tree"
     aria-label="Folders and files"
     aria-activedescendant={activeId}
     onkeydown={onkey}
+    oncontextmenu={(e) => onRowMenu(e, menuOnSelected, onmenu)}
   >
     <div class="space" style="height:{rows.length * ROW}px">
       {#each visible as r, k (r.kind === 'node' ? r.n.id : `${r.kind}${start + k}`)}
@@ -229,9 +304,11 @@
         {#if r.kind === 'node'}
           {@const n = r.n}
           {@const share = pct(n.alloc, r.parentAlloc)}
+          {@const why = whyNot(n)}
           <!-- svelte-ignore a11y_click_events_have_key_events (the tree handles keys) -->
           <div
             id={rowId(n.id)}
+            data-id={n.id}
             class="row"
             class:sel={n.id === selected}
             class:staged={app.staged[n.id]}
@@ -244,8 +321,8 @@
             onclick={() => onselect(n.id)}
             ondblclick={() => (n.dir ? onzoom(n.id) : null)}
           >
-            <span class="stage-col">
-              <input type="checkbox" class="chk" checked={!!app.staged[n.id]} onclick={(e) => (e.stopPropagation(), stage(n, e.currentTarget))} aria-label="Stage {n.name} for the Recycle Bin" tabindex="-1" />
+            <span class="stage-col" title={why || undefined}>
+              <input type="checkbox" class="chk" disabled={!!why} checked={!!app.staged[n.id]} onclick={(e) => (e.stopPropagation(), stage(n, e.currentTarget))} aria-label="Stage {n.name} for the Recycle Bin" tabindex="-1" />
             </span>
             <span class="name" style="padding-left:{r.depth * 14}px">
               <button class="tw" class:hide={!n.dir || !n.kids} onclick={(e) => (e.stopPropagation(), toggle(n))} tabindex="-1" aria-label={open.has(n.id) ? 'Collapse' : 'Expand'}>
@@ -264,7 +341,7 @@
           <div class="row more" style="transform:translateY({top}px)">
             <span></span>
             <span class="name" style="padding-left:{r.depth * 14 + 22}px">
-              <button class="link" onclick={() => load(r.id, Math.min(r.loaded + 400, Math.max(r.total, 50000)))}>Show {count(r.hidden)} more items</button>
+              <button class="link" onclick={() => load(r.id, Math.min(r.loaded + 400, Math.max(r.total, 50000)))}>Show {count(r.hidden)} more items{bySize ? '' : ', all smaller than these'}</button>
             </span>
             <span></span>
             <span class="r num muted">{bytes(r.bytes)}</span>
@@ -279,6 +356,15 @@
     </div>
   </div>
 </div>
+
+{#snippet head(key, cls)}
+  {@const c = COLS[key]}
+  {@const on = sortBy === key}
+  {@const order = sortDir > 0 ? c.up : c.down}
+  <button class="th {cls}" class:on onclick={() => sortOn(key)} aria-label={on ? `${c.label}, sorted ${order}` : `Sort by ${c.label.toLowerCase()}`} title={on ? `Sorted ${order}` : undefined}>
+    {#if on}<i class:asc={sortDir > 0}><Icon name="chevD" size={10} /></i>{/if}<span>{c.label}</span>
+  </button>
+{/snippet}
 
 <style>
   .table {
@@ -303,6 +389,41 @@
   }
   .r {
     text-align: right;
+  }
+  .th {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 3px;
+    background: transparent;
+    color: inherit;
+    white-space: nowrap;
+  }
+  .th.r {
+    justify-content: flex-end;
+  }
+  .th:hover,
+  .th.on {
+    color: var(--text);
+  }
+  .th i {
+    display: grid;
+  }
+  .th i.asc {
+    transform: rotate(180deg);
+  }
+  @container (min-width: 560.01px) {
+    .nofiles.thead,
+    .nofiles .row {
+      grid-template-columns: 28px minmax(0, 1fr) 84px 84px 88px;
+    }
+  }
+  .nofiles .c-files {
+    display: none;
   }
   /* Narrow pane: drop the least useful columns before the name gets squeezed. */
   @container (max-width: 560px) {
@@ -369,6 +490,11 @@
     display: grid;
     place-items: center;
     opacity: 0;
+  }
+  /* Off, and out of the way: a click lands on the row, whose details say why. */
+  .chk:disabled {
+    opacity: 0.35;
+    pointer-events: none;
   }
   .row:hover .stage-col,
   .row.sel .stage-col,

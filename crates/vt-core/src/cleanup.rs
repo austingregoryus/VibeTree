@@ -79,7 +79,7 @@ pub struct Item {
     pub suggested: bool,
     /// Extra lines for the inspector (e.g. old driver packages).
     pub details: Vec<Detail>,
-    /// `bytes` is Windows' usual figure, not a measurement.
+    /// `bytes` is an estimate, not a measurement.
     pub estimate: bool,
     /// Can't be selected and run: the inspector shows `steps` instead.
     pub guide: bool,
@@ -98,6 +98,9 @@ pub struct Detail {
     pub label: String,
     pub bytes: u64,
     pub note: String,
+    /// For a Linux disk image that could be read: about how much of `bytes` compacting it gives
+    /// back. `None` when that couldn't be measured, and for everything else.
+    pub reclaimable: Option<u64>,
 }
 
 #[derive(Serialize, Clone, Copy)]
@@ -137,47 +140,54 @@ const DEFS: &[Def] = &[
     // ---- developer ----
     Def { id: "npm", pack: "dev", name: "npm cache", what: "Packages npm has downloaded before.", cost: "The next install downloads them again.", how: "Empties %LOCALAPPDATA%\\npm-cache", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\npm-cache"] },
     Def { id: "yarn", pack: "dev", name: "Yarn cache", what: "Packages Yarn has downloaded before.", cost: "The next install downloads them again.", how: "Empties the Yarn cache folders", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Yarn\\Cache", "%LOCALAPPDATA%\\Yarn\\Berry\\cache"] },
-    Def { id: "pnpm", pack: "dev", name: "pnpm store", what: "pnpm's shared package store. Projects hard-link into it.", cost: "Space only comes back for packages no project still links to.", how: "Empties %LOCALAPPDATA%\\pnpm\\store", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%LOCALAPPDATA%\\pnpm\\store", "%LOCALAPPDATA%\\pnpm-cache"] },
+    Def { id: "pnpm", pack: "dev", name: "pnpm store", what: "pnpm's shared package store. Projects hard-link into it.", cost: "Space only comes back for packages no project still links to. Projects and global tools that use pnpm's shared virtual store stop working until you install them again.", how: "Empties %LOCALAPPDATA%\\pnpm\\store", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%LOCALAPPDATA%\\pnpm\\store", "%LOCALAPPDATA%\\pnpm-cache"] },
     Def { id: "bun", pack: "dev", name: "Bun cache", what: "Packages Bun has downloaded before.", cost: "The next install downloads them again.", how: "Empties ~\\.bun\\install\\cache", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%USERPROFILE%\\.bun\\install\\cache"] },
     Def { id: "pip", pack: "dev", name: "pip cache", what: "Wheels pip has downloaded or built.", cost: "Installs download or rebuild them again.", how: "Empties %LOCALAPPDATA%\\pip\\Cache", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\pip\\Cache"] },
     Def { id: "uv", pack: "dev", name: "uv cache", what: "Packages and Python builds uv has cached.", cost: "The next uv sync downloads them again.", how: "Empties %LOCALAPPDATA%\\uv\\cache", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\uv\\cache"] },
     Def { id: "cargo", pack: "dev", name: "Cargo registry cache", what: "Crate downloads and unpacked sources.", cost: "The next build downloads crates again.", how: "Empties ~\\.cargo\\registry\\cache and src", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%USERPROFILE%\\.cargo\\registry\\cache", "%USERPROFILE%\\.cargo\\registry\\src", "%USERPROFILE%\\.cargo\\git\\checkouts"] },
     Def { id: "nuget", pack: "dev", name: "NuGet packages", what: "The global NuGet package folder.", cost: "The next restore downloads packages again.", how: "Empties ~\\.nuget\\packages", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%USERPROFILE%\\.nuget\\packages", "%LOCALAPPDATA%\\NuGet\\v3-cache"] },
-    Def { id: "gradle", pack: "dev", name: "Gradle caches", what: "Dependencies and build outputs Gradle has cached.", cost: "The next build downloads and rebuilds them.", how: "Empties ~\\.gradle\\caches", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%USERPROFILE%\\.gradle\\caches", "%USERPROFILE%\\.gradle\\wrapper\\dists"] },
-    Def { id: "maven", pack: "dev", name: "Maven repository", what: "Artifacts Maven has downloaded.", cost: "The next build downloads them again.", how: "Empties ~\\.m2\\repository", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%USERPROFILE%\\.m2\\repository"] },
+    Def { id: "gradle", pack: "dev", name: "Gradle caches", what: "Dependencies and build outputs Gradle has cached.", cost: "The next build downloads and rebuilds them.", how: "Empties ~\\.gradle\\caches and ~\\.gradle\\wrapper\\dists", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%USERPROFILE%\\.gradle\\caches", "%USERPROFILE%\\.gradle\\wrapper\\dists"] },
+    Def { id: "maven", pack: "dev", name: "Maven repository", what: "Artifacts Maven has downloaded.", cost: "The next build downloads them again. Artifacts you put there yourself with mvn install must be built again.", how: "Empties ~\\.m2\\repository", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%USERPROFILE%\\.m2\\repository"] },
     Def { id: "go", pack: "dev", name: "Go caches", what: "Go's build cache and module download cache.", cost: "The next build recompiles and downloads.", how: "Empties %LOCALAPPDATA%\\go-build and ~\\go\\pkg\\mod", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\go-build", "%USERPROFILE%\\go\\pkg\\mod"] },
-    Def { id: "playwright", pack: "dev", name: "Playwright browsers", what: "Browser builds Playwright downloaded for testing.", cost: "Run `npx playwright install` to get them back.", how: "Empties %LOCALAPPDATA%\\ms-playwright", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%LOCALAPPDATA%\\ms-playwright", "%USERPROFILE%\\.cache\\puppeteer"] },
+    Def { id: "playwright", pack: "dev", name: "Playwright, Puppeteer & Cypress browsers", what: "Browser and app builds these tools downloaded for testing.", cost: "Run `npx playwright install`, `npx puppeteer browsers install` or `npx cypress install` to get them back.", how: "Empties %LOCALAPPDATA%\\ms-playwright, %LOCALAPPDATA%\\Cypress\\Cache and ~\\.cache\\puppeteer", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%LOCALAPPDATA%\\ms-playwright", "%USERPROFILE%\\.cache\\puppeteer", "%LOCALAPPDATA%\\Cypress\\Cache"] },
+    // Not pre-commit's cache: it parks uncommitted changes there as `patch*` while hooks run, and
+    // its database keeps pointing at the tools when their folders are emptied.
+    Def { id: "node-gyp", pack: "dev", name: "node-gyp headers", what: "Node.js headers for building native modules.", cost: "The next native build downloads them again.", how: "Empties %LOCALAPPDATA%\\node-gyp\\Cache", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\node-gyp\\Cache"] },
     Def { id: "electron", pack: "dev", name: "Electron build caches", what: "Electron and electron-builder downloads.", cost: "The next packaging run downloads them again.", how: "Empties the electron caches", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\electron\\Cache", "%LOCALAPPDATA%\\electron-builder\\Cache"] },
-    Def { id: "conda", pack: "dev", name: "conda package cache", what: "Package downloads conda keeps after installing them. Environments hard-link into it.", cost: "Environments keep working. Space only comes back for packages no environment still links to.", how: "Empties the pkgs folders of conda, Miniconda and Anaconda (like conda clean --all)", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%USERPROFILE%\\.conda\\pkgs", "%USERPROFILE%\\miniconda3\\pkgs", "%USERPROFILE%\\anaconda3\\pkgs"] },
+    Def { id: "conda", pack: "dev", name: "conda package cache", what: "Package downloads conda keeps after installing them. Environments hard-link into it.", cost: "Environments that hard-link or copy their packages, as conda does by default, keep working. Ones set up with soft links break. Space only comes back for packages no environment still links to.", how: "Empties the pkgs folders of conda, Miniconda and Anaconda (like conda clean --force-pkgs-dirs)", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%USERPROFILE%\\.conda\\pkgs", "%USERPROFILE%\\miniconda3\\pkgs", "%USERPROFILE%\\anaconda3\\pkgs"] },
     Def { id: "rustup", pack: "dev", name: "rustup downloads", what: "Toolchain downloads rustup has already installed.", cost: "Nothing. Installed toolchains are not touched.", how: "Empties ~\\.rustup\\downloads and ~\\.rustup\\tmp", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%USERPROFILE%\\.rustup\\downloads", "%USERPROFILE%\\.rustup\\tmp"] },
     Def { id: "composer", pack: "dev", name: "Composer cache", what: "PHP packages Composer has downloaded before.", cost: "The next install downloads them again.", how: "Empties %LOCALAPPDATA%\\Composer", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Composer"] },
-    Def { id: "deno", pack: "dev", name: "Deno cache", what: "Remote modules, npm packages and compiled code Deno has cached.", cost: "The next run downloads and compiles them again.", how: "Empties %LOCALAPPDATA%\\deno", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\deno"] },
+    Def { id: "deno", pack: "dev", name: "Deno cache", what: "Remote modules, npm packages and compiled code Deno has cached.", cost: "The next run downloads and compiles them again.", how: "Empties the deps, remote, npm and gen folders in %LOCALAPPDATA%\\deno. Data your scripts stored there (localStorage, Deno KV) stays.", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\deno\\deps", "%LOCALAPPDATA%\\deno\\remote", "%LOCALAPPDATA%\\deno\\npm", "%LOCALAPPDATA%\\deno\\gen"] },
     Def { id: "vcpkg", pack: "dev", name: "vcpkg binary cache", what: "C++ libraries vcpkg built before and kept for reuse.", cost: "The next install builds them again, which can take a while.", how: "Empties %LOCALAPPDATA%\\vcpkg\\archives", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\vcpkg\\archives"] },
     Def { id: "sccache", pack: "dev", name: "sccache", what: "Compiler outputs sccache keeps to speed up builds.", cost: "The next builds compile from scratch.", how: "Empties %LOCALAPPDATA%\\Mozilla\\sccache\\cache", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Mozilla\\sccache\\cache"] },
     Def { id: "jetbrains", pack: "dev", name: "JetBrains IDE caches", what: "Indexes and caches of IntelliJ, PyCharm, Rider, WebStorm and the other JetBrains IDEs.", cost: "Each project is indexed again the next time you open it, which can take a while.", how: "Empties the caches folder of each IDE version", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%LOCALAPPDATA%\\JetBrains\\*\\caches"] },
     Def { id: "winget-pkg", pack: "dev", name: "Winget, Scoop & Chocolatey caches", what: "Installers and packages cached by Windows package managers.", cost: "The next reinstall downloads them again.", how: "Empties WinGet temp, Scoop cache, and Chocolatey cache folders", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%TEMP%\\WinGet", "%USERPROFILE%\\scoop\\cache", "%LOCALAPPDATA%\\Temp\\chocolatey"] },
     Def { id: "android-cache", pack: "dev", name: "Android SDK & build caches", what: "Android Studio and Gradle build-cache files.", cost: "The next Android build downloads or rebuilds them.", how: "Empties ~\\.android\\cache and ~\\.android\\build-cache", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%USERPROFILE%\\.android\\cache", "%USERPROFILE%\\.android\\build-cache"] },
-    Def { id: "pub-poetry-ccache", pack: "dev", name: "Pub, Poetry, Conan & ccache", what: "Package and compiler caches for Flutter/Dart, Poetry, Conan, Coursier, MSYS2 and ccache.", cost: "The next install or compile downloads or rebuilds them.", how: "Empties Pub\\Cache, pypoetry\\Cache, ccache, Coursier and MSYS2 pacman pkg cache", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Pub\\Cache", "%LOCALAPPDATA%\\pypoetry\\Cache", "%LOCALAPPDATA%\\ccache", "%LOCALAPPDATA%\\Coursier\\Cache", "%USERPROFILE%\\.conan2\\p", "C:\\msys64\\var\\cache\\pacman\\pkg"] },
-    Def { id: "vs-packages", pack: "dev", name: "Visual Studio installer cache", what: "Packages the Visual Studio Installer keeps after installing them.", cost: "The installer downloads them again to modify, repair or update Visual Studio.", how: "Empties ProgramData\\Microsoft\\VisualStudio\\Packages (administrator)", tier: Tier::Redownload, suggested: false, action: Action::AdminContents { older_than_hours: 0 }, paths: &["%ProgramData%\\Microsoft\\VisualStudio\\Packages"] },
+    Def { id: "pub-poetry-ccache", pack: "dev", name: "Pub, Poetry & ccache", what: "Package and compiler caches for Flutter/Dart, Poetry, Coursier, MSYS2 and ccache.", cost: "The next install or compile downloads or rebuilds them.", how: "Empties Pub\\Cache\\hosted and git, pypoetry\\Cache\\cache and artifacts, ccache, Coursier and MSYS2 pacman pkg cache. Poetry's virtual environments stay.", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Pub\\Cache\\hosted", "%LOCALAPPDATA%\\Pub\\Cache\\git", "%LOCALAPPDATA%\\pypoetry\\Cache\\cache", "%LOCALAPPDATA%\\pypoetry\\Cache\\artifacts", "%LOCALAPPDATA%\\ccache", "%LOCALAPPDATA%\\Coursier\\Cache", "C:\\msys64\\var\\cache\\pacman\\pkg"] },
     // ---- AI models ----
-    Def { id: "ollama", pack: "ai", name: "Ollama models", what: "Model weights you have pulled with Ollama.", cost: "Each model must be pulled again (often several GB).", how: "Empties ~\\.ollama\\models (or OLLAMA_MODELS)", tier: Tier::Redownload, suggested: false, action: C, paths: &["%USERPROFILE%\\.ollama\\models", "%OLLAMA_MODELS%"] },
-    Def { id: "hf", pack: "ai", name: "Hugging Face cache", what: "Models and datasets downloaded by transformers, diffusers and the HF CLI.", cost: "They download again the next time code asks for them.", how: "Empties the hub, datasets, xet, modules and assets caches in ~\\.cache\\huggingface (or HF_HOME / HUGGINGFACE_HUB_CACHE). Sign-in tokens and settings stay.", tier: Tier::Redownload, suggested: false, action: C, paths: &["%USERPROFILE%\\.cache\\huggingface\\hub", "%USERPROFILE%\\.cache\\huggingface\\datasets", "%USERPROFILE%\\.cache\\huggingface\\xet", "%USERPROFILE%\\.cache\\huggingface\\modules", "%USERPROFILE%\\.cache\\huggingface\\assets", "%HF_HOME%\\hub", "%HF_HOME%\\datasets", "%HF_HOME%\\xet", "%HF_HOME%\\modules", "%HF_HOME%\\assets", "%HUGGINGFACE_HUB_CACHE%"] },
-    Def { id: "lmstudio", pack: "ai", name: "LM Studio, GPT4All & Jan models", what: "Local LLM weights downloaded by LM Studio, GPT4All, Jan and Whisper.", cost: "Download them again in each app.", how: "Empties local model folders for LM Studio, GPT4All, Jan and Whisper", tier: Tier::Redownload, suggested: false, action: C, paths: &["%USERPROFILE%\\.lmstudio\\models", "%USERPROFILE%\\.cache\\lm-studio\\models", "%LOCALAPPDATA%\\nomic.ai\\GPT4All", "%USERPROFILE%\\jan\\models", "%USERPROFILE%\\.cache\\whisper"] },
+    Def { id: "ollama", pack: "ai", name: "Ollama models", what: "Model weights you have pulled with Ollama.", cost: "Each model must be pulled again (often several GB). Models you made yourself with ollama create can't be pulled and are lost.", how: "Empties the blobs and manifests folders in ~\\.ollama\\models (or OLLAMA_MODELS)", tier: Tier::Redownload, suggested: false, action: C, paths: &["%USERPROFILE%\\.ollama\\models\\blobs", "%USERPROFILE%\\.ollama\\models\\manifests", "%OLLAMA_MODELS%\\blobs", "%OLLAMA_MODELS%\\manifests"] },
+    Def { id: "hf", pack: "ai", name: "Hugging Face cache", what: "Models and datasets downloaded by transformers, diffusers and the HF CLI.", cost: "They download again the next time code asks for them.", how: "Empties the hub, datasets, xet, modules and assets caches in ~\\.cache\\huggingface (or HF_HOME / HUGGINGFACE_HUB_CACHE). Sign-in tokens and settings stay.", tier: Tier::Redownload, suggested: false, action: C, paths: &["%USERPROFILE%\\.cache\\huggingface\\hub", "%USERPROFILE%\\.cache\\huggingface\\datasets", "%USERPROFILE%\\.cache\\huggingface\\xet", "%USERPROFILE%\\.cache\\huggingface\\modules", "%USERPROFILE%\\.cache\\huggingface\\assets", "%HF_HOME%\\hub", "%HF_HOME%\\datasets", "%HF_HOME%\\xet", "%HF_HOME%\\modules", "%HF_HOME%\\assets", "%HUGGINGFACE_HUB_CACHE%\\models--*", "%HUGGINGFACE_HUB_CACHE%\\datasets--*", "%HUGGINGFACE_HUB_CACHE%\\spaces--*"] },
+    Def { id: "lmstudio", pack: "ai", name: "LM Studio, Jan & Whisper models", what: "Local LLM weights downloaded by LM Studio, Jan and Whisper.", cost: "Download them again in each app. Models you copied in yourself are deleted too.", how: "Empties local model folders for LM Studio, Jan and Whisper", tier: Tier::Redownload, suggested: false, action: C, paths: &["%USERPROFILE%\\.lmstudio\\models", "%USERPROFILE%\\.cache\\lm-studio\\models", "%USERPROFILE%\\jan\\models", "%USERPROFILE%\\.cache\\whisper"] },
     Def { id: "ml-caches", pack: "ai", name: "PyTorch, Triton & CUDA compute caches", what: "Compiled ML kernels and model weights cached by PyTorch, Triton and NVIDIA CUDA.", cost: "Kernels recompile and weights redownload on the next run.", how: "Empties ~\\.cache\\torch, ~\\.triton\\cache and NVIDIA\\ComputeCache", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%USERPROFILE%\\.cache\\torch", "%USERPROFILE%\\.triton\\cache", "%APPDATA%\\NVIDIA\\ComputeCache"] },
     // ---- temp & logs ----
-    Def { id: "temp-user", pack: "temp", name: "Your temp folder", what: "Files programs left in %TEMP%.", cost: "Nothing. Files changed in the last 24 hours and files in use are skipped.", how: "Deletes files in %TEMP% older than 24 hours", tier: Tier::Rebuildable, suggested: true, action: Action::Contents { older_than_hours: 24 }, paths: &["%TEMP%"] },
+    Def { id: "temp-user", pack: "temp", name: "Your temp folder", what: "Files programs left in %TEMP%.", cost: "Nothing, for most programs. Files added or changed in the last 24 hours and files in use are skipped.", how: "Deletes files in %TEMP% older than 24 hours", tier: Tier::Rebuildable, suggested: true, action: Action::Contents { older_than_hours: 24 }, paths: &["%TEMP%"] },
+    // Electron apps download updates here and leave the installer behind after using it, or after
+    // the app is gone. Only `pending`: the copy above it makes the app's next update smaller.
+    Def { id: "app-updates", pack: "temp", name: "Leftover app updates", what: "Update installers that apps such as Cursor, Notion and Beeper downloaded and never removed.", cost: "Nothing if the update is installed. An app that hasn't installed it yet downloads it again. Files from the last 24 hours are skipped.", how: "Deletes files older than 24 hours in the pending folder of each %LOCALAPPDATA%\\…-updater folder", tier: Tier::Rebuildable, suggested: true, action: Action::Contents { older_than_hours: 24 }, paths: &["%LOCALAPPDATA%\\*-updater\\pending"] },
     Def { id: "crashdumps", pack: "temp", name: "Crash dumps & error reports", what: "Memory dumps and Windows Error Reporting files from crashed programs.", cost: "You can't send these crash reports anymore.", how: "Empties CrashDumps and your WER folders", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\CrashDumps", "%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportArchive", "%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportQueue"] },
     Def { id: "shaders", pack: "temp", name: "GPU shader caches", what: "Compiled GPU shaders from DirectX, NVIDIA, AMD and Intel.", cost: "Games may stutter briefly while shaders recompile.", how: "Empties D3D, NVIDIA (Local & LocalLow), AMD and Intel shader caches", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%LOCALAPPDATA%\\D3DSCache", "%LOCALAPPDATA%\\NVIDIA\\DXCache", "%LOCALAPPDATA%\\NVIDIA\\GLCache", "%USERPROFILE%\\AppData\\LocalLow\\NVIDIA\\PerDriverVersion\\DXCache", "%LOCALAPPDATA%\\AMD\\DxCache", "%LOCALAPPDATA%\\AMD\\DxcCache", "%LOCALAPPDATA%\\AMD\\GLCache", "%LOCALAPPDATA%\\AMD\\VkCache", "%LOCALAPPDATA%\\Intel\\ShaderCache", "%USERPROFILE%\\AppData\\LocalLow\\Intel\\ShaderCache"] },
     Def { id: "temp-windows", pack: "temp", name: "Windows temp folder", what: "Files left in C:\\Windows\\Temp by installers and services.", cost: "Nothing. Files from the last 24 hours and files in use are skipped.", how: "Deletes files in C:\\Windows\\Temp older than 24 hours (administrator)", tier: Tier::Rebuildable, suggested: true, action: Action::AdminContents { older_than_hours: 24 }, paths: &["%SystemRoot%\\Temp"] },
     Def { id: "inetcache", pack: "temp", name: "Windows web cache", what: "Web content cached by parts of Windows and by older apps that use its built-in web engine.", cost: "Nothing you'll notice. Files in use are skipped.", how: "Empties the folders in %LOCALAPPDATA%\\Microsoft\\Windows\\INetCache, except Content.Outlook (attachments you opened from Outlook) and Content.Word (Word's temporary copies)", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Microsoft\\Windows\\INetCache\\*"] },
-    Def { id: "store-temp", pack: "temp", name: "Store app temp files", what: "Temporary files and web caches of apps installed from the Microsoft Store.", cost: "Nothing. Files changed in the last 24 hours and files in use are skipped. Each app's own data is not touched.", how: "Deletes files older than 24 hours in each app's TempState and AC\\INetCache folders", tier: Tier::Rebuildable, suggested: true, action: Action::Contents { older_than_hours: 24 }, paths: &["%LOCALAPPDATA%\\Packages\\*\\TempState", "%LOCALAPPDATA%\\Packages\\*\\AC\\INetCache\\*"] },
+    Def { id: "store-temp", pack: "temp", name: "Store app temp files", what: "Temporary files and web caches of apps installed from the Microsoft Store.", cost: "Nothing. Files added or changed in the last 24 hours and files in use are skipped. Each app's own data is not touched.", how: "Deletes files older than 24 hours in each app's TempState and AC\\INetCache folders", tier: Tier::Rebuildable, suggested: true, action: Action::Contents { older_than_hours: 24 }, paths: &["%LOCALAPPDATA%\\Packages\\*\\TempState", "%LOCALAPPDATA%\\Packages\\*\\AC\\INetCache\\*"] },
     Def { id: "dumps-system", pack: "temp", name: "System crash dumps", what: "Small dumps Windows saved after blue screens, and reports of drivers that stopped responding.", cost: "You can't analyze those crashes anymore.", how: "Empties Windows\\Minidump and Windows\\LiveKernelReports (administrator)", tier: Tier::Rebuildable, suggested: true, action: Action::AdminContents { older_than_hours: 0 }, paths: &["%SystemRoot%\\Minidump", "%SystemRoot%\\LiveKernelReports"] },
     Def { id: "memory-dmp", pack: "temp", name: "Full memory dump", what: "MEMORY.DMP, the whole memory of the PC saved during the last blue screen. It is often as big as your RAM.", cost: "You can't analyze that crash anymore.", how: "Deletes Windows\\MEMORY.DMP (administrator)", tier: Tier::Rebuildable, suggested: true, action: Action::AdminFiles, paths: &["%SystemRoot%\\MEMORY.DMP"] },
     Def { id: "cbs-logs", pack: "temp", name: "Windows servicing logs", what: "Logs of past Windows Update and component installs.", cost: "Older update problems can't be looked into. The current log is in use and kept.", how: "Deletes files in Windows\\Logs\\CBS older than 24 hours (administrator)", tier: Tier::Rebuildable, suggested: false, action: Action::AdminContents { older_than_hours: 24 }, paths: &["%SystemRoot%\\Logs\\CBS"] },
     // ---- browsers & chat ----
-    Def { id: "chrome", pack: "browsers", name: "Chrome cache", what: "Web pages, Service Worker caches and GPU caches Chrome stored on disk.", cost: "Sites load a little slower the first time.", how: "Empties Cache, Code Cache, GPUCache, DawnCache and Service Worker caches in each profile", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Cache", "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Code Cache", "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\GPUCache", "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Service Worker\\CacheStorage", "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Service Worker\\ScriptCache", "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\DawnCache"] },
-    Def { id: "edge", pack: "browsers", name: "Edge cache", what: "Web pages, Service Worker caches and GPU caches Edge stored on disk.", cost: "Sites load a little slower the first time.", how: "Empties Cache, Code Cache, GPUCache, DawnCache and Service Worker caches in each profile", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Cache", "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Code Cache", "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\GPUCache", "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Service Worker\\CacheStorage", "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Service Worker\\ScriptCache", "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\DawnCache"] },
-    Def { id: "brave", pack: "browsers", name: "Brave cache", what: "Web pages and Service Worker caches Brave stored on disk.", cost: "Sites load a little slower the first time.", how: "Empties Cache, Code Cache and Service Worker caches in each profile", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Cache", "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Code Cache", "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Service Worker\\CacheStorage"] },
+    Def { id: "chrome-ai", pack: "browsers", name: "Chrome's built-in AI model", what: "The Gemini Nano model Chrome downloads for writing help and other features that run on this PC.", cost: "Those features stop until Chrome downloads the model again, which it may do by itself. To keep it away, turn off on-device AI in Chrome's settings.", how: "Empties User Data\\OptGuideOnDeviceModel. Close Chrome first; files in use are skipped.", tier: Tier::Redownload, suggested: false, action: C, paths: &["%LOCALAPPDATA%\\Google\\Chrome\\User Data\\OptGuideOnDeviceModel"] },
+    Def { id: "chrome", pack: "browsers", name: "Chrome cache", what: "Web pages and GPU caches Chrome stored on disk.", cost: "Sites load a little slower the first time.", how: "Empties Cache, Code Cache, GPUCache and DawnCache in each profile", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Cache", "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Code Cache", "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\GPUCache", "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\DawnCache"] },
+    Def { id: "edge", pack: "browsers", name: "Edge cache", what: "Web pages and GPU caches Edge stored on disk.", cost: "Sites load a little slower the first time.", how: "Empties Cache, Code Cache, GPUCache and DawnCache in each profile", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Cache", "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Code Cache", "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\GPUCache", "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\DawnCache"] },
+    Def { id: "brave", pack: "browsers", name: "Brave cache", what: "Web pages and code Brave stored on disk.", cost: "Sites load a little slower the first time.", how: "Empties Cache and Code Cache in each profile", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Cache", "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Code Cache"] },
+    Def { id: "web-offline", pack: "browsers", name: "Websites' offline copies", what: "What web apps saved in Chrome, Edge and Brave so they open fast or work offline.", cost: "Web apps download their files again. Anything one kept only for offline use, like saved videos or articles, is gone.", how: "Empties Service Worker\\CacheStorage in each profile", tier: Tier::Redownload, suggested: false, action: C, paths: &["%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Service Worker\\CacheStorage", "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Service Worker\\CacheStorage", "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Service Worker\\CacheStorage"] },
     Def { id: "firefox", pack: "browsers", name: "Firefox, Zen & LibreWolf cache", what: "Firefox-family disk caches.", cost: "Sites load a little slower the first time.", how: "Empties cache2 in each profile", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Mozilla\\Firefox\\Profiles\\*\\cache2", "%LOCALAPPDATA%\\zen\\Profiles\\*\\cache2", "%LOCALAPPDATA%\\LibreWolf\\Profiles\\*\\cache2"] },
     Def { id: "chat", pack: "browsers", name: "Discord, Slack, Teams & Telegram caches", what: "Images and code these apps cached.", cost: "Chats reload images the first time.", how: "Empties each app's Cache and Code Cache", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%APPDATA%\\discord\\Cache", "%APPDATA%\\discord\\Code Cache", "%APPDATA%\\discordptb\\Cache", "%APPDATA%\\discordcanary\\Cache", "%APPDATA%\\Slack\\Cache", "%APPDATA%\\Slack\\Code Cache", "%APPDATA%\\Microsoft\\Teams\\Cache", "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\EBWebView\\Default\\Cache", "%APPDATA%\\Telegram Desktop\\tdata\\user_data\\cache"] },
     Def { id: "vscode", pack: "browsers", name: "VS Code & Insiders caches", what: "Cached web content and extension downloads in VS Code.", cost: "Nothing you'll notice.", how: "Empties Cache, CachedData and CachedExtensionVSIXs", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%APPDATA%\\Code\\Cache", "%APPDATA%\\Code\\CachedData", "%APPDATA%\\Code\\CachedExtensionVSIXs", "%APPDATA%\\Code\\Code Cache", "%APPDATA%\\Code - Insiders\\Cache", "%APPDATA%\\Code - Insiders\\CachedData", "%APPDATA%\\Code - Insiders\\Code Cache"] },
@@ -186,20 +196,20 @@ const DEFS: &[Def] = &[
     Def { id: "cursor", pack: "browsers", name: "Cursor & Windsurf caches", what: "Cached web content and extension downloads in these VS Code-based editors.", cost: "Nothing you'll notice.", how: "Empties Cache, CachedData and CachedExtensionVSIXs", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%APPDATA%\\Cursor\\Cache", "%APPDATA%\\Cursor\\CachedData", "%APPDATA%\\Cursor\\CachedExtensionVSIXs", "%APPDATA%\\Cursor\\Code Cache", "%APPDATA%\\Windsurf\\Cache", "%APPDATA%\\Windsurf\\CachedData", "%APPDATA%\\Windsurf\\CachedExtensionVSIXs", "%APPDATA%\\Windsurf\\Code Cache"] },
     // ---- creative & game tools ----
     Def { id: "adobe-media", pack: "apps", name: "Adobe media cache", what: "Audio and video previews Premiere Pro, After Effects and Audition made for imported media.", cost: "They are made again when you open a project, which takes a while for big ones.", how: "Empties Adobe\\Common\\Media Cache Files, Media Cache and Peak Files", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%APPDATA%\\Adobe\\Common\\Media Cache Files", "%APPDATA%\\Adobe\\Common\\Media Cache", "%APPDATA%\\Adobe\\Common\\Peak Files"] },
-    Def { id: "creative-caches", pack: "apps", name: "DaVinci Resolve, Blender, CapCut & Figma caches", what: "Render caches and temporary media previews kept by creative apps.", cost: "Projects regenerate render caches when reopened.", how: "Empties DaVinci CacheClip, CapCut cache and Figma caches", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%USERPROFILE%\\Videos\\CacheClip", "%LOCALAPPDATA%\\CapCut\\User Data\\Cache", "%APPDATA%\\Figma\\Cache", "%APPDATA%\\Figma\\Code Cache"] },
+    Def { id: "creative-caches", pack: "apps", name: "DaVinci Resolve, CapCut & Figma caches", what: "Render caches and temporary media previews kept by creative apps.", cost: "Projects regenerate render caches when reopened.", how: "Empties DaVinci CacheClip, CapCut cache and Figma caches", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%USERPROFILE%\\Videos\\CacheClip", "%LOCALAPPDATA%\\CapCut\\User Data\\Cache", "%APPDATA%\\Figma\\Cache", "%APPDATA%\\Figma\\Code Cache"] },
     Def { id: "unity", pack: "apps", name: "Unity package & Asset Store cache", what: "Packages and downloaded Asset Store packages kept by Unity.", cost: "Projects and Asset Store downloads fetch them again when needed.", how: "Empties %LOCALAPPDATA%\\Unity\\cache and %APPDATA%\\Unity\\Asset Store-5.x", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%LOCALAPPDATA%\\Unity\\cache", "%APPDATA%\\Unity\\Asset Store-5.x"] },
     Def { id: "unreal-ddc", pack: "apps", name: "Unreal Engine shared cache", what: "Shaders and assets Unreal Engine compiled, shared between projects.", cost: "The next time you open a project it compiles them again, which can take a long time.", how: "Empties UnrealEngine\\Common\\DerivedDataCache and per-version DDC folders", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%LOCALAPPDATA%\\UnrealEngine\\Common\\DerivedDataCache", "%LOCALAPPDATA%\\UnrealEngine\\*\\DerivedDataCache"] },
-    Def { id: "steam-web", pack: "apps", name: "Steam web & launcher caches", what: "Store pages and web caches kept by Steam, Epic Games, Battle.net, GOG, EA and Ubisoft.", cost: "Launcher pages load a little slower the first time. Games are not touched.", how: "Empties launcher webcache folders", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Steam\\htmlcache", "%LOCALAPPDATA%\\EpicGamesLauncher\\Saved\\webcache_4430", "%LOCALAPPDATA%\\EpicGamesLauncher\\Saved\\webcache", "%LOCALAPPDATA%\\Battle.net\\Cache", "%LOCALAPPDATA%\\GOG.com\\Galaxy\\webcache", "%LOCALAPPDATA%\\Electronic Arts\\EA Desktop\\cache", "%LOCALAPPDATA%\\Ubisoft Game Launcher\\cache"] },
+    Def { id: "steam-web", pack: "apps", name: "Steam web & launcher caches", what: "Store pages and web caches kept by Steam, Epic Games, Battle.net, GOG, EA and Ubisoft.", cost: "Launcher pages load a little slower the first time, and store pages may ask you to sign in again. Games are not touched.", how: "Empties launcher webcache folders", tier: Tier::Rebuildable, suggested: true, action: C, paths: &["%LOCALAPPDATA%\\Steam\\htmlcache", "%LOCALAPPDATA%\\EpicGamesLauncher\\Saved\\webcache_4430", "%LOCALAPPDATA%\\EpicGamesLauncher\\Saved\\webcache", "%LOCALAPPDATA%\\Battle.net\\Cache", "%LOCALAPPDATA%\\GOG.com\\Galaxy\\webcache", "%LOCALAPPDATA%\\Electronic Arts\\EA Desktop\\cache", "%LOCALAPPDATA%\\Ubisoft Game Launcher\\cache"] },
     Def { id: "steam-shaders", pack: "apps", name: "Steam shader cache", what: "Pre-compiled Steam game shaders.", cost: "Games may recompile shaders on next launch.", how: "Empties Steam\\steamapps\\shadercache", tier: Tier::Rebuildable, suggested: false, action: C, paths: &["%ProgramFiles(x86)%\\Steam\\steamapps\\shadercache"] },
     // ---- Windows features ----
     Def { id: "hibernation", pack: "windows", name: "Hibernation file", what: "hiberfil.sys holds the contents of memory while the PC hibernates. Fast Startup uses it too.", cost: "Hibernate stops working and so does Fast Startup, so starting the PC from off can take a few seconds longer. To keep Fast Startup with a smaller file, run powercfg /h /type reduced as administrator instead.", how: "powercfg /hibernate off (administrator). Turn it back on with powercfg /hibernate on.", tier: Tier::Setting, suggested: false, action: Action::Hibernation, paths: &["%SystemDrive%\\hiberfil.sys"] },
     Def { id: "reserved-storage", pack: "windows", name: "Reserved storage", what: "Space Windows keeps free for updates, temporary files and caches, so updates don't fail on a full drive. VibeTree can't tell without administrator rights whether it is still on.", cost: "Updates can fail when the drive is nearly full. Windows refuses while an update is being installed.", how: "DISM /Online /Set-ReservedStorageState /State:Disabled (administrator). Turn it back on with /State:Enabled.", tier: Tier::Setting, suggested: false, action: Action::ReservedStorage, paths: &[] },
     Def { id: "restore-points", pack: "windows", name: "System restore points", what: "Snapshots of Windows system files, so you can undo a bad driver or update. They can use up to the limit set for each drive. VibeTree can't measure them without administrator rights.", cost: "Deleting them means you can't roll back to those points.", how: "Opens System Protection, where you can lower the limit or delete restore points with Configure.", tier: Tier::Setting, suggested: false, action: Action::Open { tool: "SystemPropertiesProtection.exe", note: "System Protection opened. Choose a drive, then Configure to lower the limit or delete restore points." }, paths: &[] },
     Def { id: "page-file", pack: "windows", name: "Page file", what: "pagefile.sys and swapfile.sys extend memory onto the disk. Windows sizes them to the RAM in use.", cost: "Making it smaller can make apps crash or refuse to open when memory runs low. Letting Windows manage it is best for most PCs.", how: "Opens Performance Options. The page file is under Advanced → Virtual memory → Change.", tier: Tier::Setting, suggested: false, action: Action::Open { tool: "SystemPropertiesPerformance.exe", note: "Performance Options opened. The page file is under Advanced → Virtual memory → Change." }, paths: &["%SystemDrive%\\pagefile.sys", "%SystemDrive%\\swapfile.sys"] },
-    Def { id: "virtual-disks", pack: "windows", name: "WSL and Docker virtual disks", what: "Linux distributions in WSL and Docker Desktop store their files in .vhdx disk images. These grow as Linux uses space but don't shrink on their own when files are deleted inside.", cost: "Nothing is deleted. The steps give back space that Linux no longer uses.", how: "VibeTree doesn't run these. Follow the steps below, with Docker Desktop and your WSL apps closed.", tier: Tier::Guide, suggested: false, action: Action::Guide, paths: &[] },
+    Def { id: "virtual-disks", pack: "windows", name: "WSL and Docker virtual disks", what: "Linux distributions in WSL and Docker Desktop store their files in .vhdx disk images. These grow as Linux uses space but don't shrink on their own when files are deleted inside.", cost: "The WSL steps delete nothing: they give back space Linux no longer uses. The Docker step deletes its build cache. Back up anything important first.", how: "VibeTree doesn't run these. Follow the steps below, with Docker Desktop and your WSL apps closed.", tier: Tier::Guide, suggested: false, action: Action::Guide, paths: &[] },
     // ---- system ----
     Def { id: "windows-old", pack: "system", name: "Previous Windows installation", what: "Windows.old, kept so you can roll back the last Windows upgrade.", cost: "You lose the ability to go back to the previous version of Windows.", how: "Opens Windows Disk Cleanup (Clean up system files → Previous Windows installation)", tier: Tier::Permanent, suggested: false, action: Action::DiskCleanup, paths: &["%SystemDrive%\\Windows.old"] },
-    Def { id: "wu-download", pack: "system", name: "Windows Update downloads", what: "Update packages already installed.", cost: "Nothing. Windows downloads again anything it still needs.", how: "Empties SoftwareDistribution\\Download (administrator)", tier: Tier::Rebuildable, suggested: true, action: Action::AdminContents { older_than_hours: 0 }, paths: &["%SystemRoot%\\SoftwareDistribution\\Download"] },
+    Def { id: "wu-download", pack: "system", name: "Windows Update downloads", what: "Update packages Windows downloaded, both installed ones and any waiting to install.", cost: "Windows downloads again anything it still needs, including an update that was waiting.", how: "Empties SoftwareDistribution\\Download (administrator)", tier: Tier::Rebuildable, suggested: true, action: Action::AdminContents { older_than_hours: 0 }, paths: &["%SystemRoot%\\SoftwareDistribution\\Download"] },
     Def { id: "delivery-opt", pack: "system", name: "Delivery Optimization cache", what: "Update pieces Windows shares with other PCs.", cost: "Nothing. Windows rebuilds it when needed.", how: "Empties the Delivery Optimization cache (administrator)", tier: Tier::Rebuildable, suggested: true, action: Action::AdminContents { older_than_hours: 0 }, paths: &["%SystemRoot%\\ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache", "%SystemRoot%\\SoftwareDistribution\\DeliveryOptimization"] },
     Def { id: "wer-system", pack: "system", name: "System error reports", what: "Crash reports Windows keeps for all users.", cost: "You can't send these reports anymore.", how: "Empties ProgramData\\Microsoft\\Windows\\WER (administrator)", tier: Tier::Rebuildable, suggested: true, action: Action::AdminContents { older_than_hours: 0 }, paths: &["%ProgramData%\\Microsoft\\Windows\\WER\\ReportArchive", "%ProgramData%\\Microsoft\\Windows\\WER\\ReportQueue"] },
     Def { id: "drivers", pack: "system", name: "Old driver versions", what: "Windows keeps every driver package it has installed so it can roll back. These have a newer version of the same driver installed.", cost: "You lose the ability to roll back these drivers. Windows refuses to remove any driver a device is using.", how: "pnputil /delete-driver <package> (no /force). A restore point is made first.", tier: Tier::Permanent, suggested: false, action: Action::Drivers, paths: &["%SystemRoot%\\System32\\DriverStore\\FileRepository"] },
@@ -285,7 +295,8 @@ const WILDCARD_NEVER: &[&str] = &["Content.Outlook", "Content.Word"];
 /// Expands a location against existing non-link folders. The first segment may be a
 /// `%VAR%`; any later segment may be `*`, which matches each folder there. Every segment
 /// after the first is checked as it is joined, so a junction or symlink at a wildcard match
-/// or anywhere further along is never followed.
+/// or anywhere further along is never followed. A segment may also hold one `*` beside other
+/// text (`models--*`, `*-updater`), which matches folders whose names start and end that way.
 fn resolve(pattern: &str) -> Vec<PathBuf> {
     let mut segs = pattern.split('\\').filter(|s| !s.is_empty());
     let Some(first) = segs.next() else { return vec![] };
@@ -298,10 +309,13 @@ fn resolve(pattern: &str) -> Vec<PathBuf> {
     for seg in segs {
         let mut next = Vec::new();
         for c in &cur {
-            if seg == "*" {
+            if let Some((prefix, suffix)) = seg.to_lowercase().split_once('*') {
                 let Ok(rd) = std::fs::read_dir(c) else { continue };
                 for e in rd.flatten() {
                     let name = e.file_name();
+                    if !name.to_string_lossy().to_lowercase().strip_prefix(prefix).is_some_and(|rest| rest.ends_with(suffix)) {
+                        continue;
+                    }
                     if WILDCARD_NEVER.iter().any(|n| name.to_string_lossy().eq_ignore_ascii_case(n)) {
                         continue;
                     }
@@ -430,26 +444,48 @@ pub fn virtual_disks() -> Vec<VirtualDisk> {
     out
 }
 
-/// What to run for each disk. WSL 2 can make a distribution's disk sparse, after which
-/// Windows gets space back as Linux frees it; `fstrim` hands back what is free already.
+/// What to run for each disk: `fstrim` marks what Linux no longer uses, then diskpart gives it
+/// back to Windows. Not `--set-sparse`: WSL has refused it for corrupting disks.
 pub fn disk_steps(disks: &[VirtualDisk]) -> Vec<String> {
-    let mut steps = vec!["wsl --shutdown".to_string()];
+    let mut steps = Vec::new();
     for d in disks.iter().filter(|d| !d.distro.is_empty()) {
         let n = if d.distro.contains(' ') { format!("\"{}\"", d.distro) } else { d.distro.clone() };
-        steps.push(format!("wsl --manage {n} --set-sparse true"));
         steps.push(format!("wsl -d {n} -u root fstrim -av"));
     }
     if disks.iter().any(|d| d.distro.is_empty()) {
-        steps.push("docker system prune -a   (removes unused images, containers and build cache; then Docker Desktop → Troubleshoot → Clean / Purge data if it is still big)".into());
+        steps.push("docker builder prune   (deletes Docker's build cache; images, containers and volumes stay)".into());
     }
+    steps.push("wsl --shutdown   (quit Docker Desktop first)".into());
+    steps.push("diskpart   (as administrator; then type the lines below for each disk)".into());
+    for d in disks {
+        steps.push(format!("select vdisk file=\"{}\"", d.path));
+        steps.push("compact vdisk".into());
+    }
+    steps.push("exit".into());
     steps
 }
 
 /// Finds and measures every rule's locations. With a scan of the same drive, sizes come
 /// from the scan where possible; otherwise each folder is measured on disk, in parallel.
 pub fn scan(tree: Option<&Tree>, now: i64) -> Vec<Item> {
+    scan_rules(tree, now, |_| true)
+}
+
+/// [`scan`] without the old drivers. Windows' driver tool takes longer than every other rule
+/// together (8 s or more), so the page shows these first and adds [`drivers_item`] later.
+pub fn scan_without_drivers(tree: Option<&Tree>, now: i64) -> Vec<Item> {
+    scan_rules(tree, now, |d| d.action != Action::Drivers)
+}
+
+/// The old drivers rule alone, if there are any.
+pub fn drivers_item(now: i64) -> Option<Item> {
+    scan_rules(None, now, |d| d.action == Action::Drivers).pop()
+}
+
+fn scan_rules(tree: Option<&Tree>, now: i64, wanted: impl Fn(&Def) -> bool + Sync) -> Vec<Item> {
     let mut items: Vec<Item> = DEFS
         .par_iter()
+        .filter(|d| wanted(d))
         .filter_map(|d| {
             let mut paths = locations(d);
             let cutoff = match d.action {
@@ -469,9 +505,11 @@ pub fn scan(tree: Option<&Tree>, now: i64) -> Vec<Item> {
                 Action::ReservedStorage => bytes = reserved_storage(),
                 Action::Guide => {
                     let disks = virtual_disks();
-                    for v in &disks {
-                        bytes += v.bytes;
-                        details.push(Detail { label: v.label.clone(), bytes: v.bytes, note: v.path.clone() });
+                    let gives: Vec<Option<u64>> = disks.par_iter().map(|v| crate::vdisk::inspect(&v.path).ok().map(|u| u.reclaimable)).collect();
+                    for (v, give) in disks.iter().zip(gives) {
+                        // What can come back, or the whole file while that isn't known.
+                        bytes += give.unwrap_or(v.bytes);
+                        details.push(Detail { label: v.label.clone(), bytes: v.bytes, note: v.path.clone(), reclaimable: give });
                     }
                     paths = disks.iter().map(|v| v.path.clone()).collect();
                     files = disks.len() as u64;
@@ -489,7 +527,7 @@ pub fn scan(tree: Option<&Tree>, now: i64) -> Vec<Item> {
                     let olds = old_drivers();
                     for o in &olds {
                         bytes += o.bytes;
-                        details.push(Detail { label: format!("{} {}", o.original, o.version), bytes: o.bytes, note: o.published.clone() });
+                        details.push(Detail { label: format!("{} {}", o.original, o.version), bytes: o.bytes, note: o.published.clone(), reclaimable: None });
                     }
                 }
                 _ => {
@@ -516,7 +554,7 @@ pub fn scan(tree: Option<&Tree>, now: i64) -> Vec<Item> {
                 files,
                 suggested: d.suggested,
                 details,
-                estimate: matches!(d.action, Action::ReservedStorage),
+                estimate: matches!(d.action, Action::ReservedStorage | Action::Guide),
                 guide: matches!(d.action, Action::Guide),
                 steps,
                 overlaps: Vec::new(),
@@ -650,8 +688,8 @@ pub fn run_contents(paths: &[String], older_than_hours: i64, now: i64, strict: b
     Ok(total)
 }
 
-/// Last line of defence: never empty a drive root, a profile root, or Windows itself,
-/// and only plain absolute paths (no `..`, no device paths).
+/// Last line of defence: never empty a drive root, a profile root, Windows itself, a folder that
+/// holds any of them, or installers' records (see [`crate::protect::never_empty`]), and only plain absolute paths (no `..`, no device paths).
 fn guard(p: &str) -> anyhow::Result<()> {
     let plain = win::plain_path(p).replace('/', "\\");
     let norm = plain.trim_end_matches('\\').to_ascii_lowercase();
@@ -662,37 +700,25 @@ fn guard(p: &str) -> anyhow::Result<()> {
     for seg in norm.split('\\').skip(1) {
         anyhow::ensure!(seg != ".." && seg != ".", "refusing to empty {p}: unusual path segment {seg}");
     }
-    let mut banned: Vec<String> = [
-        "%SystemDrive%",
-        "%SystemRoot%",
-        "%SystemRoot%\\System32",
-        "%USERPROFILE%",
-        "%USERPROFILE%\\Documents",
-        "%USERPROFILE%\\Desktop",
-        "%USERPROFILE%\\Downloads",
-        "%USERPROFILE%\\Pictures",
-        "%LOCALAPPDATA%",
-        "%APPDATA%",
-        "%ProgramFiles%",
-        "%ProgramFiles(x86)%",
-        "%ProgramData%",
-    ]
-    .iter()
-    .filter_map(|v| expand(v))
-    .map(|s| s.trim_end_matches('\\').to_ascii_lowercase())
-    .collect();
-    banned.push(String::new());
-    anyhow::ensure!(!banned.contains(&norm), "refusing to empty {p}");
+    if let Some(why) = crate::protect::never_empty(p) {
+        anyhow::bail!("refusing to empty {p}: {why}");
+    }
     Ok(())
 }
 
 // ---- Recycle Bin ----
 
 fn recycle_bin_size() -> (u64, u64) {
+    recycle_bin_size_on(None)
+}
+
+/// Bytes and items in the Recycle Bin of one drive (`C:`), or of all of them.
+pub fn recycle_bin_size_on(drive: Option<&str>) -> (u64, u64) {
     use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
     let mut info: SHQUERYRBINFO = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHQUERYRBINFO>() as u32;
-    let hr = unsafe { SHQueryRecycleBinW(std::ptr::null(), &mut info) };
+    let root = drive.map(|d| win::wide_nul(&format!("{}\\", d.trim_end_matches('\\'))));
+    let hr = unsafe { SHQueryRecycleBinW(root.as_ref().map_or(std::ptr::null(), |r| r.as_ptr()), &mut info) };
     if hr == 0 {
         (info.i64Size as u64, info.i64NumItems as u64)
     } else {
@@ -862,6 +888,7 @@ pub struct Artifact {
     /// Newest change to the project's own files, outside the build folder.
     pub touched: i64,
     pub git: bool,
+    /// Empty when nothing in the project says how to get it back.
     pub rebuild: &'static str,
     /// Optional warning shown in the inspector (e.g. Unity Library re-import time).
     pub caution: &'static str,
@@ -975,6 +1002,21 @@ fn artifact_rule(t: &Tree, c: u32, sibling_names: &[String]) -> Option<&'static 
     None
 }
 
+/// How a Python environment comes back, from the files beside it: the command, a warning, and
+/// whether it may be picked for the user. Only a list of its packages makes it safe to pick.
+/// `pyproject.toml` alone often holds nothing but tool settings.
+fn venv_rebuild(names: &[String]) -> (&'static str, &'static str, bool) {
+    let has = |n: &str| names.iter().any(|x| x.eq_ignore_ascii_case(n));
+    const LISTED: [(&str, &str); 5] = [("uv.lock", "uv sync"), ("poetry.lock", "poetry install"), ("pdm.lock", "pdm install"), ("Pipfile.lock", "pipenv sync"), ("requirements.txt", "pip install -r requirements.txt")];
+    if let Some((_, cmd)) = LISTED.iter().find(|(f, _)| has(f)) {
+        return (cmd, "", true);
+    }
+    if has("pyproject.toml") {
+        return ("uv sync", "Packages that pyproject.toml doesn't list are gone for good.", false);
+    }
+    ("", "Nothing in the project lists the packages in it, so you would have to remember them and install them again.", false)
+}
+
 fn live_names(t: &Tree, d: u32) -> Vec<String> {
     t.children(d).filter(|&c| t.flags(c) & F_GONE == 0).map(|c| t.name(c)).collect()
 }
@@ -988,6 +1030,9 @@ pub fn confirm_artifact(t: &Tree, c: u32, path: &str) -> Result<(), &'static str
     }
     if !t.path(c).eq_ignore_ascii_case(path) {
         return Err("The scan changed since you chose this; review again");
+    }
+    if crate::protect::is_installed_software(path) {
+        return Err("Part of an installed program");
     }
     let parent = t.parent(c);
     if artifact_rule(t, c, &live_names(t, parent)).is_none() {
@@ -1004,8 +1049,34 @@ pub fn confirm_artifact(t: &Tree, c: u32, path: &str) -> Result<(), &'static str
     Ok(())
 }
 
+/// Checks the folder on disk, right before deleting it: still a real folder with its project's
+/// marker file beside it. The scan can be hours old, or a file saved on another day.
+pub fn confirm_artifact_on_disk(path: &str) -> Result<(), &'static str> {
+    const CHANGED: &str = "The folder changed since the scan. Scan again and review";
+    let p = Path::new(path);
+    if crate::protect::is_installed_software(path) {
+        return Err("Part of an installed program");
+    }
+    if !is_real_dir(p) {
+        return Err("The folder isn't there anymore");
+    }
+    let names = |d: &Path| -> Vec<String> { std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect() };
+    let (Some(parent), Some(name)) = (p.parent(), p.file_name().map(|n| n.to_string_lossy().into_owned())) else { return Err(CHANGED) };
+    let (beside, inside) = (names(parent), names(p));
+    let has = |v: &[String], m: &str| v.iter().any(|n| marker_matches(n, m));
+    let ok = ARTIFACTS.iter().filter(|a| a.dir.eq_ignore_ascii_case(&name)).any(|a| {
+        (has(&beside, a.marker) || (matches!(a.dir, ".venv" | "venv") && has(&inside, "pyvenv.cfg"))) && a.marker2.is_none_or(|m| has(&beside, m)) && a.inside.is_none_or(|m| has(&inside, m))
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(CHANGED)
+    }
+}
+
 /// Build folders inside projects, found from a scan. Nested ones (inside another
-/// node_modules or target) are skipped. Zero-allocation fast path for directories without
+/// node_modules or target) are skipped, and so is installed software: the `node_modules` of a
+/// global npm package or an editor extension is part of that program. Zero-allocation fast path for directories without
 /// any candidate artifact folder name.
 pub fn project_artifacts(t: &Tree) -> Vec<Artifact> {
     let mut out = Vec::new();
@@ -1043,6 +1114,7 @@ pub fn project_artifacts(t: &Tree) -> Vec<Artifact> {
             }
             let named = is_artifact_name_wide(t.name_wide(c));
             match artifact_rule(t, c, &names) {
+                Some(_) if crate::protect::is_installed_software(&t.path(c)) => {}
                 Some(rule) => {
                     let kind = rule.dir;
                     let mut rebuild = rule.rebuild;
@@ -1054,6 +1126,10 @@ pub fn project_artifacts(t: &Tree) -> Vec<Artifact> {
                         } else if names.iter().any(|n| n == "bun.lockb" || n == "bun.lock") {
                             rebuild = "bun install";
                         }
+                    }
+                    let (mut caution, mut auto_stale) = (rule.caution, rule.auto_stale);
+                    if matches!(kind, ".venv" | "venv") {
+                        (rebuild, caution, auto_stale) = venv_rebuild(&names);
                     }
                     let touched = kids.iter().filter(|&&s| s != c).map(|&s| t.mtime(s)).max().unwrap_or(0);
                     out.push(Artifact {
@@ -1067,10 +1143,13 @@ pub fn project_artifacts(t: &Tree) -> Vec<Artifact> {
                         touched,
                         git: names.iter().any(|n| n == ".git"),
                         rebuild,
-                        caution: rule.caution,
-                        auto_stale: rule.auto_stale,
+                        caution,
+                        auto_stale,
                     });
                 }
+                // Not a project's: a global install (`<node>\node_modules`). The packages in it
+                // are installed programs, so their own node_modules aren't build folders.
+                None if wide_eq_ascii_ci(t.name_wide(c), "node_modules") => {}
                 None if named => stack.push(c), // same name but not a project build folder: keep looking inside
                 None => {
                     let w = t.name_wide(c);
@@ -1478,6 +1557,16 @@ mod tests {
     }
 
     #[test]
+    fn environments_are_only_picked_when_their_packages_are_listed() {
+        let v = |n: &[&str]| venv_rebuild(&n.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(v(&["main.py", "Requirements.txt"]), ("pip install -r requirements.txt", "", true));
+        assert_eq!(v(&["pyproject.toml", "uv.lock"]), ("uv sync", "", true));
+        assert!(!v(&["pyproject.toml"]).2);
+        let (cmd, warning, pick) = v(&["main.py"]);
+        assert!(cmd.is_empty() && !warning.is_empty() && !pick);
+    }
+
+    #[test]
     fn finds_project_artifacts() {
         let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
         let mut r = RawTree::default();
@@ -1492,6 +1581,12 @@ mod tests {
         r.push(nm, &w("big.js"), 0, 1, 1_000_000, 900);
         let notproj = r.push(0, &w("node_modules"), F_DIR, 0, 0, 0); // no package.json beside it
         r.push(notproj, &w("x"), 0, 1, 4096, 0);
+        let global = r.push(notproj, &w("some-cli"), F_DIR, 0, 0, 0); // a globally installed tool
+        r.push(global, &w("package.json"), 0, 1, 4096, 0);
+        r.push(global, &w("node_modules"), F_DIR, 0, 0, 0);
+        let ext = r.push(0, &w("Program Files"), F_DIR, 0, 0, 0);
+        r.push(ext, &w("package.json"), 0, 1, 4096, 0);
+        r.push(ext, &w("node_modules"), F_DIR, 0, 0, 0);
         let proj2 = r.push(0, &w("tool"), F_DIR, 0, 0, 0);
         r.push(proj2, &w("Cargo.toml"), 0, 1, 4096, 0);
         r.push(proj2, &w("target"), F_DIR | F_REPARSE, 0, 0, 0); // a junction: never offered
@@ -1511,6 +1606,65 @@ mod tests {
         assert!(confirm_artifact(&t, notproj, &t.path(notproj)).is_err(), "no marker file");
         let link = t.children(0).flat_map(|d| t.children(d)).find(|&g| t.name(g) == "target").unwrap();
         assert!(confirm_artifact(&t, link, &t.path(link)).is_err(), "links refused");
+    }
+
+    #[test]
+    fn build_folders_are_checked_on_disk() {
+        let base = std::env::temp_dir().join(format!("vt-art-{}", std::process::id()));
+        // %TEMP% is inside AppData, which counts as installed software.
+        let base = if crate::protect::is_installed_software(&base.to_string_lossy()) { Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target").join(format!("vt-art-{}", std::process::id())) } else { base };
+        let _ = std::fs::remove_dir_all(&base);
+        let nm = base.join("app").join("node_modules");
+        std::fs::create_dir_all(&nm).unwrap();
+        let s = nm.to_string_lossy().into_owned();
+        let before = confirm_artifact_on_disk(&s);
+        std::fs::write(base.join("app").join("package.json"), b"{}").unwrap();
+        let after = confirm_artifact_on_disk(&s);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(before.is_err(), "no marker beside it");
+        assert_eq!(after, Ok(()));
+        assert!(confirm_artifact_on_disk(&s).is_err(), "gone");
+    }
+
+    #[test]
+    fn rules_leave_user_data_alone() {
+        let paths = |id: &str| DEFS.iter().find(|d| d.id == id).unwrap_or_else(|| panic!("{id}")).paths;
+        assert!(DEFS.iter().all(|d| d.id != "vs-packages"), "holds Visual Studio's install records");
+        assert!(DEFS.iter().flat_map(|d| d.paths).all(|p| !p.to_lowercase().contains("gpt4all")), "chats are kept beside the models");
+        assert!(!paths("deno").contains(&"%LOCALAPPDATA%\\deno"), "localStorage and KV data are in there");
+        assert!(!paths("pub-poetry-ccache").contains(&"%LOCALAPPDATA%\\pypoetry\\Cache"), "virtualenvs are in there");
+        // A variable the user sets can name any folder, so a rule never empties all of it.
+        for d in DEFS.iter().filter(|d| d.id != "temp-user") {
+            for p in d.paths {
+                assert!(!(p.starts_with('%') && p.ends_with('%')), "{} empties {p} whole", d.id);
+            }
+        }
+        // No folder rule can be aimed at a place the guard refuses.
+        for d in DEFS.iter().filter(|d| matches!(d.action, Action::Contents { .. } | Action::AdminContents { .. })) {
+            for p in d.paths.iter().filter(|p| !p.contains('*')).filter_map(|p| expand(p)) {
+                assert!(guard(&p).is_ok(), "{}: {p}", d.id);
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_matches_part_of_a_name() {
+        let base = std::env::temp_dir().join(format!("vt-prefix-{}", std::process::id()));
+        for d in ["models--a--b", "Models--c", "datasets--x", "my-own-work", "Cursor-Updater", "updater", "app-updater-old"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        std::env::set_var("VT_TEST_PREFIX", &base);
+        let mut got: Vec<String> = resolve("%VT_TEST_PREFIX%\\models--*").iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        got.sort();
+        let ends: Vec<PathBuf> = resolve("%VT_TEST_PREFIX%\\*-updater");
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(got, ["Models--c", "models--a--b"]);
+        assert_eq!(ends, [base.join("Cursor-Updater")]);
+        for d in DEFS {
+            for p in d.paths {
+                assert!(p.split('\\').all(|seg| seg.matches('*').count() <= 1), "{}: a segment can hold one wildcard: {p}", d.id);
+            }
+        }
     }
 
     #[test]
@@ -1571,10 +1725,12 @@ mod tests {
     fn disk_steps_quote_names() {
         let d = |label: &str, distro: &str| VirtualDisk { label: label.into(), distro: distro.into(), path: String::new(), bytes: 1 };
         let s = disk_steps(&[d("WSL: Ubuntu", "Ubuntu"), d("WSL", "My Distro"), d("Docker Desktop", "")]);
-        assert_eq!(s[0], "wsl --shutdown");
-        assert!(s.contains(&"wsl --manage Ubuntu --set-sparse true".to_string()));
-        assert!(s.contains(&"wsl --manage \"My Distro\" --set-sparse true".to_string()));
-        assert!(s.last().unwrap().starts_with("docker system prune"));
+        let at = |t: &str| s.iter().position(|x| x.starts_with(t)).unwrap_or_else(|| panic!("{t} not in {s:?}"));
+        assert!(at("wsl -d Ubuntu -u root fstrim") < at("wsl --shutdown"), "trim needs the distribution running");
+        assert!(at("wsl -d \"My Distro\" -u root fstrim") < at("wsl --shutdown"));
+        assert!(at("docker builder prune") < at("wsl --shutdown"));
+        assert!(at("wsl --shutdown") < at("diskpart") && at("diskpart") < at("select vdisk"));
+        assert!(!s.iter().any(|x| x.contains("set-sparse") || x.contains("system prune")), "nothing that can lose data");
     }
 
     #[test]

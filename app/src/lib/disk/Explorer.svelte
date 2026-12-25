@@ -8,16 +8,39 @@
   import Treemap from './Treemap.svelte';
   import TopFiles from './TopFiles.svelte';
   import Types from './Types.svelte';
-  import { api, inTauri, bytes, count, date, pct, errText, F } from '../api.js';
-  import { app, toast, toggleStage, startScan, refreshTreeAfterDelete } from '../state.svelte.js';
+  import ContextMenu from './ContextMenu.svelte';
+  import { whyNot, stageItem, reveal, terminal, copyPath, rescan, countsKnown, READ_ONLY } from './actions.js';
+  import { api, inTauri, bytes, count, date, ago, nowUnix, pct, plural, errText, F } from '../api.js';
+  import { app, toast, refreshTreeAfterDelete } from '../state.svelte.js';
   import { modalOpen, inFormControl, modal } from '../a11y.js';
 
-  let { onnewscan } = $props();
+  let { onnewscan, shown = true } = $props();
 
+  const TABS = [
+    ['tree', 'Folders'],
+    ['top', 'Largest files'],
+    ['types', 'Types & age'],
+    ['grew', 'What grew'],
+    ['dupes', 'Duplicates'],
+  ];
   let tab = $state('tree');
   let lens = $state('type');
   let depth = $state(4);
   let split = $state(46); // % width of the list pane
+  const MIN_SPLIT = 28;
+  const MAX_SPLIT = 70;
+  const setSplit = (v) => (split = Math.max(MIN_SPLIT, Math.min(MAX_SPLIT, v)));
+
+  const saved = $derived(app.summary?.saved);
+  const why = $derived(sel ? whyNot(sel) : '');
+
+  /** "20 minutes ago" on the day itself, then whole days. */
+  function since(unix) {
+    const s = nowUnix() - unix;
+    if (s < 0 || s >= 86400) return ago(unix).toLowerCase();
+    if (s < 90) return 'a moment ago';
+    return s < 5400 ? `${Math.round(s / 60)} minutes ago` : `${plural(Math.round(s / 3600), 'hour')} ago`;
+  }
 
   // Breadcrumbs for the focus.
   let crumbs = $state([]);
@@ -90,9 +113,64 @@
     }
   }
 
+  // ---------- the right-click menu ----------
+  let menu = $state(null); // { x, y, node, path }
+  // Its item belongs to the tree it was opened on.
+  $effect(() => {
+    void app.version;
+    menu = null;
+  });
+  async function openMenu(id, x, y) {
+    select(id);
+    try {
+      const [node, path] = await Promise.all([api.node(id), api.pathOf(id)]);
+      menu = { x, y, node, path };
+    } catch (e) {
+      toast(errText(e), 'bad');
+    }
+  }
+  function menuItems({ node: n, path }) {
+    const items = [];
+    if (n.dir && n.id !== app.focus) items.push({ label: 'Open here', icon: 'zoom', run: () => zoom(n.id) });
+    if (!n.dir && n.parent != null && n.parent !== app.focus) items.push({ label: 'Open its folder here', icon: 'zoom', run: () => zoom(n.parent) });
+    items.push({ label: 'Show in Explorer', icon: 'open', run: () => reveal(n.id) });
+    items.push({ label: 'Copy path', icon: 'copy', run: () => copyPath(path) });
+    if (n.dir) items.push({ label: 'Open terminal', icon: 'terminal', run: () => terminal(n.id) });
+    items.push(null, { label: app.staged[n.id] ? 'Unstage' : 'Stage to reclaim', icon: 'tray', why: whyNot(n), run: () => stageItem(n, path) });
+    return items;
+  }
+
+  // ---------- keyboard ----------
+  let tabBar;
+  function onTabKey(e) {
+    const i = TABS.findIndex(([id]) => id === tab);
+    let j;
+    if (e.key === 'ArrowRight') j = (i + 1) % TABS.length;
+    else if (e.key === 'ArrowLeft') j = (i + TABS.length - 1) % TABS.length;
+    else if (e.key === 'Home') j = 0;
+    else if (e.key === 'End') j = TABS.length - 1;
+    else return;
+    e.preventDefault();
+    tab = TABS[j][0];
+    tabBar.children[j].focus();
+  }
+  $effect(() => {
+    const i = TABS.findIndex(([id]) => id === tab);
+    tabBar?.children[i]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
+
+  function onSplitKey(e) {
+    if (e.key === 'ArrowLeft') setSplit(split - 2);
+    else if (e.key === 'ArrowRight') setSplit(split + 2);
+    else if (e.key === 'Home') setSplit(MIN_SPLIT);
+    else if (e.key === 'End') setSplit(MAX_SPLIT);
+    else return;
+    e.preventDefault();
+  }
+
   function onkey(e) {
     // This view stays mounted while hidden, and Backspace belongs to text fields and buttons.
-    if (app.view !== 'disk' || modalOpen() || inFormControl(e)) return;
+    if (!shown || menu || app.view !== 'disk' || modalOpen() || inFormControl(e)) return;
     if ((e.key === 'Backspace' || (e.altKey && e.key === 'ArrowUp')) && crumbs.length > 1) {
       e.preventDefault();
       up();
@@ -117,13 +195,15 @@
   function dragStart(e) {
     e.preventDefault();
     const b = body.getBoundingClientRect();
-    const move = (ev) => (split = Math.max(28, Math.min(70, ((ev.clientX - b.left) / b.width) * 100)));
+    const move = (ev) => setSplit(((ev.clientX - b.left) / b.width) * 100);
     const stop = () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointercancel', stop);
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', stop);
+    window.addEventListener('pointercancel', stop);
   }
 
   function flagBadges(f) {
@@ -150,7 +230,7 @@
         {#if i}<Icon name="chevR" size={12} />{/if}
         <button class="crumb" class:cur={i === crumbs.length - 1} onclick={() => zoom(c.id)}>{c.name}</button>
       {/each}
-      {#if focusNode}<span class="num muted total">{bytes(focusNode.alloc)} · {count(focusNode.files)} files</span>{/if}
+      {#if focusNode}<span class="num muted total">{bytes(focusNode.alloc)}{countsKnown() ? ` · ${plural(focusNode.files, 'file')}` : ''}</span>{/if}
     </nav>
     <div class="seg" role="radiogroup" aria-label="Colour blocks by">
       <button role="radio" aria-checked={lens === 'type'} class:on={lens === 'type'} onclick={() => (lens = 'type')}>Type</button>
@@ -162,8 +242,10 @@
         {#each [1, 2, 3, 4, 5, 6] as d}<option value={d}>{d}</option>{/each}
       </select>
     </label>
-    <button class="btn subtle icon" onclick={saveSnapshot} aria-label="Save this scan" title="Save this scan"><Icon name="save" size={16} /></button>
-    <button class="btn subtle icon" onclick={() => startScan(app.summary.meta.root_path, app.summary.meta.mode === 'mft')} aria-label="Scan again" title="Scan again"><Icon name="refresh" size={16} /></button>
+    <span title={saved === 'recent' ? 'This scan has no small files. Scan again to save a full one' : 'Save this scan'}>
+      <button class="btn subtle icon" onclick={saveSnapshot} disabled={saved === 'recent'} aria-label="Save this scan"><Icon name="save" size={16} /></button>
+    </span>
+    <button class="btn subtle icon" onclick={rescan} aria-label="Scan again" title="Scan again"><Icon name="refresh" size={16} /></button>
     <button class="btn small" onclick={onnewscan}>New scan</button>
   </div>
 
@@ -175,33 +257,60 @@
     </div>
   {/if}
 
+  {#if saved}
+    {@const at = app.summary.meta.started}
+    <div class="banner saved" role="status">
+      <Icon name="clock" size={16} />
+      <span title={date(at)}>
+        {#if saved === 'recent'}From {since(at)}. Small files are left out, and nothing can be removed until you scan again.{:else}A saved scan from {since(at)}. Nothing can be removed until you scan again.{/if}
+      </span>
+      <button class="btn primary small" onclick={rescan}>Scan again</button>
+    </div>
+  {/if}
+
   <div class="body" bind:this={body} style="grid-template-columns:{split}% 6px 1fr">
     <section class="left">
-      <div class="tabs" role="tablist">
-        {#each [['tree', 'Folders'], ['top', 'Largest files'], ['types', 'Types & age'], ['grew', 'What grew'], ['dupes', 'Duplicates']] as [id, label]}
-          <button role="tab" aria-selected={tab === id} class:on={tab === id} onclick={() => (tab = id)}>{label}</button>
-        {/each}
+      <div class="tabwrap">
+        <!-- svelte-ignore a11y_interactive_supports_focus (the tabs inside take focus) -->
+        <div class="tabs" role="tablist" aria-label="Lists" bind:this={tabBar} onkeydown={onTabKey}>
+          {#each TABS as [id, label] (id)}
+            <button role="tab" id="disk-tab-{id}" aria-controls="disk-tabpanel" tabindex={tab === id ? 0 : -1} aria-selected={tab === id} class:on={tab === id} onclick={() => (tab = id)}>{label}</button>
+          {/each}
+        </div>
       </div>
-      <div class="tabbody">
-        {#if tab === 'tree'}
-          <TreeTable focus={app.focus} version={app.version} selected={app.selected} onselect={select} onzoom={zoom} />
-        {:else if tab === 'top'}
-          <TopFiles focus={app.focus} version={app.version} selected={app.selected} onselect={select} />
+      <div class="tabbody" id="disk-tabpanel" role="tabpanel" aria-labelledby="disk-tab-{tab}">
+        <div class="folders" hidden={tab !== 'tree'}>
+          <TreeTable focus={app.focus} version={app.version} selected={app.selected} shown={shown && tab === 'tree'} onselect={select} onzoom={zoom} onmenu={openMenu} />
+        </div>
+        {#if tab === 'top'}
+          <TopFiles focus={app.focus} version={app.version} selected={app.selected} onselect={select} onmenu={openMenu} />
         {:else if tab === 'grew'}
-          <Grew focus={app.focus} version={app.version} selected={app.selected} onselect={select} onzoom={zoom} />
+          <Grew focus={app.focus} version={app.version} selected={app.selected} onselect={select} onzoom={zoom} onmenu={openMenu} />
         {:else if tab === 'dupes'}
-          <Dupes focus={app.focus} version={app.version} selected={app.selected} onselect={select} />
-        {:else}
-          <Types focus={app.focus} version={app.version} />
+          <Dupes focus={app.focus} version={app.version} selected={app.selected} onselect={select} onmenu={openMenu} />
+        {:else if tab === 'types'}
+          <Types focus={app.focus} version={app.version} selected={app.selected} onselect={select} onmenu={openMenu} />
         {/if}
       </div>
     </section>
 
-    <div class="splitter" role="separator" aria-orientation="vertical" aria-label="Resize panes" onpointerdown={dragStart}></div>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (a separator that moves is a control) -->
+    <div
+      class="splitter"
+      role="separator"
+      tabindex="0"
+      aria-orientation="vertical"
+      aria-label="Width of the list"
+      aria-valuenow={Math.round(split)}
+      aria-valuemin={MIN_SPLIT}
+      aria-valuemax={MAX_SPLIT}
+      onpointerdown={dragStart}
+      onkeydown={onSplitKey}
+    ></div>
 
     <section class="right">
       <div class="map">
-        <Treemap focus={app.focus} {lens} {depth} version={app.version} selected={app.selected} onselect={select} onzoom={zoom} />
+        <Treemap focus={app.focus} {lens} {depth} version={app.version} selected={app.selected} onselect={select} onzoom={zoom} onmenu={openMenu} />
       </div>
       <div class="inspector" aria-live="polite">
         {#if sel}
@@ -212,27 +321,31 @@
           </div>
           <div class="ins-actions">
             {#if sel.dir && sel.id !== app.focus}<button class="btn small" onclick={() => zoom(sel.id)} title="Zoom in"><Icon name="zoom" size={14} /><span class="al">Zoom in</span></button>{/if}
-            <button class="btn small" onclick={() => api.reveal(sel.id)} title="Show in Explorer"><Icon name="open" size={14} /><span class="al">Show in Explorer</span></button>
-            <button class="btn small" onclick={() => api.openTerminal(sel.id)} title="Open a terminal here"><Icon name="terminal" size={14} /><span class="al">Terminal</span></button>
+            <button class="btn small" onclick={() => reveal(sel.id)} title="Show in Explorer"><Icon name="open" size={14} /><span class="al">Show in Explorer</span></button>
+            <button class="btn small" onclick={() => terminal(sel.id)} title="Open a terminal here"><Icon name="terminal" size={14} /><span class="al">Terminal</span></button>
             {#if sel.dir && sel.id !== 0 && (sel.flags & (F.COMPRESSED | F.WOF))}
-              <button class="btn small" disabled={uncompBusy || !!app.scanning} onclick={askUncompress} title="Turn off compression for the files in this folder">
-                <span class="al">{uncompBusy ? 'Uncompressing…' : 'Uncompress'}</span>
-              </button>
+              <span title={saved ? READ_ONLY : 'Turn off compression for the files in this folder'}>
+                <button class="btn small" disabled={uncompBusy || !!app.scanning || !!saved} onclick={askUncompress}>{uncompBusy ? 'Uncompressing…' : 'Uncompress'}</button>
+              </span>
             {/if}
             {#if sel.id !== 0}
-              <button class="btn small" class:primary={!app.staged[sel.id]} onclick={() => toggleStage(sel, selPath)} title={app.staged[sel.id] ? 'Unstage' : 'Stage to reclaim'}>
-                <Icon name="tray" size={14} /><span class="al">{app.staged[sel.id] ? 'Unstage' : 'Stage to reclaim'}</span>
-              </button>
+              {@const act = app.staged[sel.id] ? 'Unstage' : 'Stage to reclaim'}
+              <span title={why || act}>
+                <button class="btn small" class:primary={!app.staged[sel.id]} disabled={!!why} onclick={() => stageItem(sel, selPath)} aria-label={act} aria-describedby={why ? 'ins-why' : undefined}>
+                  <Icon name="tray" size={14} /><span class="al">{act}</span>
+                </button>
+              </span>
             {/if}
           </div>
           <div class="ins-path num" title={selPath}>{selPath}</div>
           <div class="ins-facts muted">
             <span><b class="num">{bytes(sel.alloc)}</b> on disk</span>
             {#if sel.size !== sel.alloc}<span>{bytes(sel.size)} of data</span>{/if}
-            {#if sel.dir}<span>{count(sel.files)} files</span>{/if}
+            {#if sel.dir && countsKnown()}<span>{plural(sel.files, 'file')}</span>{/if}
             {#if focusNode && sel.id !== focusNode.id}<span>{pct(sel.alloc, focusNode.alloc).toFixed(1)}% of {focusNode.name}</span>{/if}
             <span>Changed {date(sel.mtime)}</span>
           </div>
+          {#if why && sel.id !== 0}<div class="ins-why" id="ins-why" title={why}><Icon name="shield" size={13} /><span>Can't be staged. {why}.</span></div>{/if}
         {:else}
           <p class="muted hint">Click a block or a row to see what it is. Double-click a folder to zoom in, Backspace to go back up.</p>
         {/if}
@@ -240,6 +353,10 @@
     </section>
   </div>
 </div>
+
+{#if menu}
+  <ContextMenu x={menu.x} y={menu.y} label="Actions for {menu.node.name}" items={menuItems(menu)} onclose={() => (menu = null)} />
+{/if}
 
 {#if uncompAsk}
   <div class="scrim">
@@ -402,6 +519,10 @@
     flex: 1;
     min-width: 0;
   }
+  .banner.saved {
+    color: var(--text2);
+    background: var(--accent-soft);
+  }
   .left,
   .right {
     display: grid;
@@ -411,11 +532,19 @@
   .left {
     grid-template-rows: 40px 1fr;
   }
+  .tabwrap {
+    container-type: inline-size;
+    min-width: 0;
+  }
+  /* One line always: tighter when the pane is narrow, and it scrolls when even that is too wide. */
   .tabs {
     display: flex;
+    height: 100%;
     gap: 4px;
     padding: 0 12px;
     align-items: stretch;
+    overflow-x: auto;
+    scrollbar-width: none;
   }
   .tabs button {
     position: relative;
@@ -423,6 +552,11 @@
     background: transparent;
     padding: 0 10px;
     color: var(--text2);
+    white-space: nowrap;
+    flex: none;
+  }
+  .tabs button:focus-visible {
+    outline-offset: -3px;
   }
   .tabs button:hover {
     color: var(--text);
@@ -441,6 +575,23 @@
     border-radius: 2px;
     background: var(--accent);
   }
+  @container (max-width: 480px) {
+    .tabs {
+      gap: 0;
+      padding: 0 4px;
+    }
+    .tabs button {
+      padding: 0 7px;
+      font-size: 12px;
+    }
+    .tabs button.on::after {
+      left: 7px;
+      right: 7px;
+    }
+  }
+  .folders {
+    height: 100%;
+  }
   .tabbody {
     min-height: 0;
     border-top: 1px solid var(--stroke);
@@ -458,7 +609,11 @@
     width: 1px;
     background: var(--stroke);
   }
-  .splitter:hover::after {
+  .splitter:focus-visible {
+    outline: none;
+  }
+  .splitter:hover::after,
+  .splitter:focus-visible::after {
     background: var(--accent);
     width: 2px;
   }
@@ -472,10 +627,10 @@
   /* Fixed height: selecting something must never resize (and re-lay out) the map. */
   .inspector {
     container-type: inline-size;
-    height: 96px;
+    height: 112px;
     display: grid;
     grid-template-columns: 28px minmax(0, 1fr) auto;
-    grid-template-rows: 30px 18px 20px;
+    grid-template-rows: 30px 18px 20px auto;
     align-content: center;
     column-gap: 10px;
     padding: 6px 2px;
@@ -484,6 +639,7 @@
   }
   .ins-ico {
     grid-row: 1 / span 3;
+    align-self: start;
     color: var(--text3);
     padding-top: 4px;
   }
@@ -518,6 +674,20 @@
     gap: 14px;
     font-size: 12px;
     white-space: nowrap;
+    overflow: hidden;
+  }
+  .ins-why {
+    grid-column: 2 / -1;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    min-width: 0;
+    font-size: 12px;
+    line-height: 14px;
+    color: var(--text2);
+  }
+  .ins-why span {
+    max-height: 28px;
     overflow: hidden;
   }
   .ins-facts b {

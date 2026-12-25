@@ -6,13 +6,15 @@
 //!   options: --top N   --save file.vts   --json
 //! vt open <file.vts>          summarise a saved snapshot
 //! vt volumes                  list drives
+//! vt plan [file.vts]          what to remove to free space, least regret first (removes nothing)
+//!   options: --free 30G   --drive C:   --json
 //! ```
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
-use vt_core::{analyze, mft, snapshot, walk, win, Progress, Tree};
+use vt_core::{analyze, mft, plan, snapshot, walk, win, Progress, Tree};
 
 fn main() {
     if let Err(e) = run() {
@@ -74,6 +76,37 @@ fn run() -> anyhow::Result<()> {
                 }
             }
         }
+        "plan" => {
+            // Read-only: prints what the "Free up space" planner would pick.
+            let goal = opt("--free").map(|v| size(&v).ok_or_else(|| anyhow::anyhow!("--free takes a size like 30G or 500M"))).transpose()?;
+            let tree = target.map(|p| snapshot::load(&PathBuf::from(p))).transpose()?;
+            let drive = opt("--drive").or_else(|| tree.as_ref().map(|t| t.meta.root_path.clone()).filter(|r| r.as_bytes().get(1) == Some(&b':'))).unwrap_or_else(win::windows_dir);
+            let drive = drive.get(..2).ok_or_else(|| anyhow::anyhow!("--drive takes a drive like C:"))?.to_uppercase();
+            let now = win::now_unix();
+            let items = vt_core::cleanup::scan(tree.as_ref(), now);
+            let steps = plan::gather(&drive, tree.as_ref(), &items, &[], now);
+            let picks = plan::pick(&steps, goal.unwrap_or(u64::MAX));
+            let gets = plan::total(&picks);
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", serde_json::json!({ "drive": drive, "goal": goal, "frees": gets, "picks": picks.iter().map(|s| &s.key).collect::<Vec<_>>(), "steps": steps }));
+                return Ok(());
+            }
+            for s in &picks {
+                println!("{:>10}{} {:8} {}{}\n{:>12} {}", gb(s.bytes), if s.about { "~" } else { " " }, format!("{:?}", s.level), s.name, if s.admin { "  (admin)" } else { "" }, "", s.cost);
+            }
+            for i in items.iter().filter(|i| i.id == "virtual-disks") {
+                for d in &i.details {
+                    println!("\n{}: {} on disk, {}", d.label, gb(d.bytes), d.reclaimable.map_or("couldn't be measured".into(), |r| format!("about {} can come back (see Cleanup, Windows features)", gb(r))));
+                }
+            }
+            println!("\n{} on {drive} from {} entries. Nothing was removed.", gb(gets), picks.len());
+            if goal.is_some_and(|g| gets < g) {
+                println!("That is everything VibeTree would pick by itself. These are your call:");
+                for s in steps.iter().filter(|s| s.level == plan::Level::Yours).take(top) {
+                    println!("{:>10}{} {}  {}", gb(s.bytes), if s.about { "~" } else { " " }, s.name, s.path);
+                }
+            }
+        }
         "apps" => {
             let tree = target.map(|p| snapshot::load(&PathBuf::from(p))).transpose()?;
             let now = win::now_unix();
@@ -126,7 +159,7 @@ fn run() -> anyhow::Result<()> {
             }
         }
         _ => {
-            println!("vt scan <path> | vt fast <letter> | vt open <file.vts> | vt volumes\n  options: --top N  --save file.vts  --json");
+            println!("vt scan <path> | vt fast <letter> | vt open <file.vts> | vt volumes | vt plan [file.vts] [--free 30G] [--drive C:]\n  options: --top N  --save file.vts  --json");
         }
     }
     Ok(())
@@ -144,6 +177,20 @@ fn spawn_ticker(p: Arc<Progress>) -> std::thread::JoinHandle<()> {
             }
         }
     })
+}
+
+/// "30G", "1.5 TB" or "500m" in bytes, in the binary units Explorer uses.
+fn size(s: &str) -> Option<u64> {
+    let s = s.trim().to_ascii_uppercase();
+    let s = s.strip_suffix('B').unwrap_or(&s).trim_end();
+    let (n, unit) = match s.char_indices().last()? {
+        (i, 'M') => (&s[..i], 1u64 << 20),
+        (i, 'G') => (&s[..i], 1 << 30),
+        (i, 'T') => (&s[..i], 1 << 40),
+        _ => return None,
+    };
+    let n: f64 = n.trim().parse().ok()?;
+    (n > 0.0 && n < 1e6).then(|| (n * unit as f64) as u64)
 }
 
 fn gb(b: u64) -> String {
@@ -191,4 +238,19 @@ fn report(t: &Tree, top: usize, json: bool) {
 
 fn serde_json_like(t: &Tree, c: u32) -> String {
     format!("{{\"name\":{:?},\"alloc\":{},\"size\":{},\"files\":{}}}", t.name(c), t.alloc(c), t.size(c), t.files(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::size;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(size("30G"), Some(30 << 30));
+        assert_eq!(size("1.5 tb"), Some(3 << 39));
+        assert_eq!(size("500m"), Some(500 << 20));
+        for bad in ["", "G", "30", "-3G", "NaNG", "infG", "\u{e9}"] {
+            assert_eq!(size(bad), None, "{bad}");
+        }
+    }
 }

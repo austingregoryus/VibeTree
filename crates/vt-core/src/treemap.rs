@@ -6,6 +6,7 @@
 
 use crate::analyze::{age_bucket, category_of};
 use crate::model::Tree;
+use rayon::prelude::*;
 
 pub const K_FILE: u8 = 0;
 /// Directory drawn with a header band; its children sit below the band.
@@ -44,7 +45,8 @@ pub struct Rect {
     pub h: f32,
     pub depth: u8,
     pub kind: u8,
-    /// File category (see `analyze::Cat`), 255 for directories.
+    /// File category (see `analyze::Cat`). For a [`K_DIR_LEAF`], the one that takes the most
+    /// space in it. 255 for other folders and when there is none.
     pub cat: u8,
     /// Age bucket (see `analyze::age_bucket`).
     pub age: u8,
@@ -55,6 +57,8 @@ pub fn layout(t: &Tree, root: u32, w: f32, h: f32, o: &Opts) -> Vec<Rect> {
     if w >= 1.0 && h >= 1.0 && t.disk(root) > 0 {
         place(t, root, 0.0, 0.0, w, h, 1, o, &mut out);
     }
+    // A closed folder shows the colour of what fills it.
+    out.par_iter_mut().filter(|r| r.kind == K_DIR_LEAF).for_each(|r| r.cat = t.main_kind(r.id));
     out
 }
 
@@ -205,6 +209,28 @@ mod tests {
             assert!((q.2 * q.3 - a).abs() < 1e-3, "{q:?} vs {a}");
             assert!(q.0 >= -1e-4 && q.1 >= -1e-4 && q.0 + q.2 <= 6.0001 && q.1 + q.3 <= 4.0001);
         }
+    }
+
+    #[test]
+    fn closed_folders_take_the_colour_of_what_fills_them() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let mut r = RawTree::default();
+        r.push(NONE, &w("C:\\"), F_DIR, 0, 0, 0);
+        let films = r.push(0, &w("films"), F_DIR, 0, 0, 0);
+        let sub = r.push(films, &w("sub"), F_DIR, 0, 0, 0);
+        r.push(sub, &w("a.mkv"), 0, 0, 600_000, 0);
+        r.push(films, &w("b.png"), 0, 0, 300_000, 0);
+        r.push(films, &w("c.png"), 0, 0, 200_000, 0);
+        let t = Tree::from_raw(r, ScanMeta::default());
+        let o = Opts { max_depth: 1, ..Default::default() };
+        for _ in 0..2 {
+            let rects = layout(&t, 0, 400.0, 300.0, &o);
+            assert_eq!((rects.len(), rects[0].kind, rects[0].cat), (1, K_DIR_LEAF, crate::analyze::Cat::Video as u8));
+        }
+        // Nothing in it takes space.
+        let mut r = RawTree::default();
+        r.push(NONE, &w("C:\\"), F_DIR, 0, 0, 0);
+        assert_eq!(Tree::from_raw(r, ScanMeta::default()).main_kind(0), 255);
     }
 
     #[test]

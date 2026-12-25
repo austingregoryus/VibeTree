@@ -3,8 +3,10 @@
   import Icon from '../Icon.svelte';
   import { api, bytes, ago, date } from '../api.js';
   import { app } from '../state.svelte.js';
+  import { stageItem, whyNot } from './actions.js';
+  import { isMenuKey, onRowMenu, openAtRow } from './menu.js';
 
-  let { focus, version, selected, onselect, onzoom } = $props();
+  let { focus, version, selected, onselect, onzoom, onmenu } = $props();
 
   // Earlier scans of this folder, and the one compared against.
   let hist = $state(null); // { entries, bytes } | null while loading
@@ -17,6 +19,7 @@
   // What changed in the focused folder.
   let data = $state(null);
   let spots = $state([]);
+  let nodes = $state.raw(new Map()); // id → node, for the rows that still exist: says which can be staged
 
   const errText = (e) => (typeof e === 'string' ? e : e?.message ?? String(e));
   const when = (t) => {
@@ -78,7 +81,12 @@
     if (!c) return;
     const my = ++grewSeq;
     api.grewRows(f, 400).then(
-      (r) => my === grewSeq && (data = r),
+      async (r) => {
+        if (my !== grewSeq) return;
+        data = r;
+        const got = await api.nodes(r.rows.filter((x) => x.id != null).map((x) => x.id)).catch(() => []);
+        if (my === grewSeq) nodes = new Map(got.map((n) => [n.id, n]));
+      },
       (e) => my === grewSeq && ((data = null), (error = errText(e))),
     );
     api.grewHotspots(f, 6).then(
@@ -102,7 +110,20 @@
   const live = $derived(data ? data.rows.filter((r) => r.id != null) : []);
   const activeId = $derived(live.some((r) => r.id === selected) ? rowId(selected) : undefined);
 
+  async function stage(id, el = null) {
+    const n = nodes.get(id);
+    if (!n) return;
+    const path = await api.pathOf(id).catch(() => null);
+    const res = path && stageItem(n, path);
+    if (el && res !== 'staged') el.checked = false;
+  }
+
+  function menuOnSelected() {
+    if (activeId) openAtRow(document.getElementById(activeId), selected, onmenu);
+  }
+
   function onkey(e) {
+    if (isMenuKey(e)) return e.preventDefault(), menuOnSelected();
     if (!live.length || e.altKey || e.ctrlKey || e.metaKey) return;
     const i = live.findIndex((r) => r.id === selected);
     const go = (j) => onselect(live[Math.max(0, Math.min(live.length - 1, j))].id);
@@ -127,6 +148,10 @@
         break;
       case 'Enter':
         if (i >= 0 && live[i].dir) onzoom(live[i].id);
+        break;
+      case ' ':
+      case 'Delete':
+        if (i >= 0) stage(live[i].id);
         break;
       default:
         return;
@@ -186,7 +211,7 @@
       <section class="spots" aria-label="Where it grew">
         <h4>Where it grew</h4>
         {#each spots as s (s.id)}
-          <button class="spot" onclick={() => (s.id === focus ? onselect(s.id) : onzoom(s.id))} title={s.path || 'This folder'}>
+          <button class="spot" data-id={s.id} oncontextmenu={(e) => onRowMenu(e, () => openAtRow(e.currentTarget, s.id, onmenu), onmenu)} onclick={() => (s.id === focus ? onselect(s.id) : onzoom(s.id))} title={s.path || 'This folder'}>
             <Icon name="folder" size={14} />
             <span class="sp">{s.path || 'Files directly in this folder'}</span>
             <span class="num up">{signed(s.here)}</span>
@@ -196,9 +221,9 @@
     {/if}
 
     <div class="thead">
-      <span>Name</span><span class="r">Before</span><span class="r">Now</span><span class="r">Change</span>
+      <span></span><span>Name</span><span class="r">Before</span><span class="r">Now</span><span class="r">Change</span>
     </div>
-    <div class="list" role="listbox" aria-label="What changed" aria-activedescendant={activeId} tabindex="0" onkeydown={onkey}>
+    <div class="list" role="listbox" aria-label="What changed" aria-activedescendant={activeId} tabindex="0" onkeydown={onkey} oncontextmenu={(e) => onRowMenu(e, menuOnSelected, onmenu)}>
       {#if !data && !error}
         <p class="muted pad">Comparing…</p>
       {:else if data && !data.rows.length && !data.other}
@@ -208,7 +233,7 @@
         {#each data.rows as r, k (r.id ?? `gone-${k}-${r.name}`)}
           {#if r.id != null}
             <!-- svelte-ignore a11y_click_events_have_key_events (the list handles keys) -->
-            <div id={rowId(r.id)} class="row" class:sel={r.id === selected} role="option" tabindex="-1" aria-selected={r.id === selected} onclick={() => onselect(r.id)} ondblclick={() => r.dir && onzoom(r.id)}>
+            <div id={rowId(r.id)} data-id={r.id} class="row" class:sel={r.id === selected} role="option" tabindex="-1" aria-selected={r.id === selected} onclick={() => onselect(r.id)} ondblclick={() => r.dir && onzoom(r.id)}>
               {@render cells(r)}
             </div>
           {:else}
@@ -242,6 +267,11 @@
 </div>
 
 {#snippet cells(r)}
+  {@const n = r.id != null ? nodes.get(r.id) : null}
+  {@const why = n ? whyNot(n) : ''}
+  <span class="c" title={why || undefined}>
+    {#if n}<input type="checkbox" class="chk" tabindex="-1" disabled={!!why} checked={!!app.staged[n.id]} onclick={(e) => (e.stopPropagation(), stage(n.id, e.currentTarget))} aria-label="Stage {r.name}" />{/if}
+  </span>
   <span class="name">
     <Icon name={r.dir ? 'folder' : 'file'} size={14} />
     <span class="nm" title={r.name}>{r.name}</span>
@@ -354,10 +384,10 @@
   .thead,
   .row {
     display: grid;
-    grid-template-columns: minmax(140px, 1fr) 84px 84px 150px;
-    gap: 0 10px;
+    grid-template-columns: 24px minmax(130px, 1fr) 76px 76px 140px;
+    gap: 0 8px;
     align-items: center;
-    padding: 0 12px 0 8px;
+    padding: 0 12px 0 0;
   }
   .thead {
     height: 32px;
@@ -384,6 +414,14 @@
   }
   .row.gone {
     color: var(--text2);
+  }
+  .c {
+    display: grid;
+    place-items: center;
+  }
+  .chk:disabled {
+    opacity: 0.35;
+    pointer-events: none;
   }
   .name {
     display: flex;
@@ -435,13 +473,13 @@
   .change b {
     font-weight: 600;
   }
-  @container (max-width: 480px) {
+  @container (max-width: 520px) {
     .thead,
     .row {
-      grid-template-columns: minmax(0, 1fr) 80px 130px;
+      grid-template-columns: 24px minmax(0, 1fr) 76px 120px;
     }
-    .thead span:nth-child(2),
-    .row > :nth-child(2) {
+    .thead span:nth-child(3),
+    .row > :nth-child(3) {
       display: none;
     }
   }

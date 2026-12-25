@@ -100,7 +100,20 @@ const dto = (i) => ({
   kids: live(i).length,
   parent: N[i].parent >= 0 ? N[i].parent : null,
   cat: cat(i),
+  keep: keep(i),
 });
+/** Like protect::refusal: why an item can't be moved to the Recycle Bin, or null. */
+function keep(i) {
+  const p = path(i).toLowerCase();
+  if (/^c:\\(pagefile|swapfile)\.sys$/.test(p)) return "Windows' memory file. Cleanup, Windows features shows how to shrink it";
+  if (p === 'c:\\hiberfil.sys') return 'The hibernation file. Turn it off in Cleanup, Windows features';
+  if (i === 0) return 'A whole drive';
+  if (/^c:\\windows(\\|$)/.test(p)) return 'Part of Windows';
+  if (p === 'c:\\users') return 'Holds every user account';
+  if (/^c:\\users\\[^\\]+(\\(appdata(\\(local|roaming|locallow))?|documents|desktop|downloads|pictures|videos|music))?$/.test(p)) return 'One of the main folders of a user account';
+  if (p === 'c:\\program files') return 'Holds installed programs. Uninstall them in Apps instead';
+  return null;
+}
 const ageBucket = (t) => {
   const d = (now - t) / 86400;
   return d < 7 ? 0 : d < 31 ? 1 : d < 92 ? 2 : d < 365 ? 3 : d < 730 ? 4 : 5;
@@ -152,6 +165,13 @@ function squarify(areas, x, y, w, h) {
   return out;
 }
 
+/** The category that takes the most space under folder `i`, like Tree::main_kind. */
+function mainKind(i) {
+  const sums = {};
+  subtree(i, (c) => !N[c].dir && (sums[cat(c)] = (sums[cat(c)] ?? 0) + alloc[c]));
+  const best = Object.entries(sums).sort((x, y) => y[1] - x[1])[0];
+  return best?.[1] ? +best[0] : 255;
+}
 function layout(rootId, W, H, maxDepth) {
   const out = [];
   const place = (d, x, y, w, h, depth) => {
@@ -184,7 +204,7 @@ function layout(rootId, W, H, maxDepth) {
         inner = null;
       if (nest && rw >= 90 && rh >= 44) (kind = 1), (inner = [rx + 1, ry + 18, rw - 2, rh - 19]);
       else if (nest && rw >= 10 && rh >= 10) (kind = 2), (inner = [rx + 1, ry + 1, rw - 2, rh - 2]);
-      out.push({ id, x: rx, y: ry, w: rw, h: rh, depth, kind, cat: 255, age });
+      out.push({ id, x: rx, y: ry, w: rw, h: rh, depth, kind, cat: kind === 3 ? mainKind(id) : 255, age });
       if (inner && inner[2] * inner[3] >= 30) place(id, ...inner, depth + 1);
     });
   };
@@ -207,6 +227,9 @@ function subtree(i, fn) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let scanned = false;
+let recent = false; // the open scan is an earlier one
+// `?nobin` in the address pretends the drive has no Recycle Bin, as on a USB stick or a share.
+const NO_BIN = location.search.includes('nobin');
 
 const CLEAN = [
   ['pnpm', 'dev', 'pnpm store', 20.5 * GB, 'rebuildable', false, false],
@@ -221,7 +244,7 @@ const CLEAN = [
   ['winsxs', 'system', 'Superseded components', 0, 'permanent', true, false],
   ['chrome', 'browsers', 'Chrome cache', 1.6 * GB, 'rebuildable', false, true],
   ['shaders', 'temp', 'Shader caches', 900 * MB, 'rebuildable', false, false],
-  ['virtual-disks', 'windows', 'WSL and Docker virtual disks', 78 * GB, 'guide', false, false],
+  ['virtual-disks', 'windows', 'WSL and Docker virtual disks', 43 * GB, 'guide', false, false],
   ['hibernation', 'windows', 'Hibernation file', 12.7 * GB, 'setting', true, false],
   ['reserved-storage', 'windows', 'Reserved storage', 7 * GB, 'setting', true, false],
   ['restore-points', 'windows', 'System restore points', 0, 'setting', false, false],
@@ -541,10 +564,21 @@ async function run(cmd, a) {
         await sleep(70);
       }
       scanned = true;
-      return { root: dto(0), meta: { root_path: 'C:\\', mode: a.fast ? 'mft' : 'walk', started: now, duration_ms: 1480, denied: 3, volume_total: 1863 * GB, volume_free: 1863 * GB - alloc[0] * 1.04 }, nodes: N.length };
+      recent = false;
+      return { root: dto(0), meta: { root_path: 'C:\\', mode: a.fast ? 'mft' : 'walk', started: now, duration_ms: 1480, denied: 3, volume_total: 1863 * GB, volume_free: 1863 * GB - alloc[0] * 1.04 }, nodes: N.length, saved: null, no_bin: NO_BIN };
     }
     case 'current':
-      return scanned ? invoke('scan', { fast: false, onProgress: { onmessage() {} } }) : null;
+      return scanned ? invoke(recent ? 'reopen_last' : 'scan', { again: true, fast: false, onProgress: { onmessage() {} } }) : null;
+    case 'find_path': {
+      const p = String(a.path).toLowerCase();
+      const i = N.findIndex((_, i) => path(i).toLowerCase() === p);
+      return i < 0 || gone.has(i) ? null : i;
+    }
+    case 'reopen_last':
+      // `?last` in the address shows the app as it starts with an earlier scan.
+      if (!a?.again && (scanned || !location.search.includes('last'))) return null;
+      scanned = recent = true;
+      return { root: dto(0), meta: { root_path: 'C:\\', mode: 'mft', started: now - 3 * 3600, duration_ms: 1480, denied: 0, volume_total: 1863 * GB, volume_free: 1863 * GB - alloc[0] * 1.04 }, nodes: N.length, saved: 'recent', no_bin: NO_BIN };
     case 'cancel_scan':
       return null;
     case 'children': {
@@ -597,11 +631,14 @@ async function run(cmd, a) {
     case 'recycle': {
       // items: [{ id, path }]. A stale id/path pair is refused; the pagefile is "locked".
       const removed = [],
-        failed = [];
+        failed = [],
+        refused = [];
       let freed = 0;
       for (const { id, path: p } of a.items) {
         const same = N[id] && path(id).toLowerCase() === String(p).toLowerCase();
-        if (!same || /pagefile|hiberfil/i.test(N[id].name)) {
+        const why = !same ? null : (keep(id) ?? (NO_BIN && !a.permanent ? 'This drive has no Recycle Bin, so removing it would delete it for good' : null));
+        if (why) refused.push([p, why]);
+        if (!same || why) {
           failed.push(p);
           continue;
         }
@@ -616,7 +653,7 @@ async function run(cmd, a) {
         }
         removed.push(id);
       }
-      return { removed, freed, failed, error: failed.length ? 'Windows stopped before every item was moved to the Recycle Bin.' : null };
+      return { removed, freed, failed, refused, error: failed.length > refused.length ? 'Windows stopped before every item was removed.' : null };
     }
     case 'reveal':
     case 'reveal_path':
@@ -624,16 +661,14 @@ async function run(cmd, a) {
     case 'open_recycle_bin':
     case 'save_snapshot':
       return null;
-    case 'waste_lenses':
+    case 'waste_lenses': {
+      const old = (i, more) => ({ id: i, name: N[i].name, path: path(i), bytes: alloc[i], mtime: now - 75 * 86400, ...more });
+      const inDl = N[dl].kids.filter((i) => !gone.has(i) && !N[i].dir);
       return {
-        installers: [
-          { id: 101, name: 'Node-v22.14.0-x64.msi', path: 'C:\\Users\\alex\\Downloads\\Node-v22.14.0-x64.msi', bytes: 31 * MB, mtime: now - 75 * 86400, kind: 'installer', installed_app: 'Node.js' },
-          { id: 102, name: 'ubuntu-24.04.2-desktop-amd64.iso', path: 'C:\\Users\\alex\\Downloads\\ubuntu-24.04.2-desktop-amd64.iso', bytes: 5.9 * GB, mtime: now - 110 * 86400, kind: 'archive', installed_app: null },
-        ],
-        archives: [
-          { id: 103, name: 'blender-4.3.2-windows-x64.zip', path: 'C:\\Users\\alex\\Downloads\\blender-4.3.2-windows-x64.zip', bytes: 340 * MB, mtime: now - 62 * 86400, folder_name: 'blender-4.3.2-windows-x64', folder_bytes: 980 * MB },
-        ],
+        installers: inDl.filter((i) => /\.(iso|msi|exe)$/.test(N[i].name)).map((i) => old(i, { kind: /iso$/.test(N[i].name) ? 'archive' : 'installer', installed_app: /exe$|msi$/.test(N[i].name) ? 'Sample app' : null })),
+        archives: inDl.filter((i) => /\.zip$/.test(N[i].name)).map((i) => old(i, { folder_name: N[i].name.replace(/\.zip$/, ''), folder_bytes: alloc[i] * 3 })),
       };
+    }
     case 'system_space_audit':
       return { mode: 'walk', volume_total: 1000 * GB, volume_used: 620 * GB, scanned: 582 * GB, unaccounted: 38 * GB, hiberfil: 12.8 * GB, pagefile: 8.5 * GB, svi: 0, system_files_in_scan: false };
     case 'wof_compress_folder':
@@ -671,6 +706,9 @@ async function run(cmd, a) {
       return null;
     case 'dupes_hardlink':
       return { linked: (a.targets ?? []).map((t) => [t.id, t.path]), freed: (a.targets?.length ?? 0) * 120 * MB, skipped: [] };
+    case 'cleanup_drivers':
+      await sleep(3000);
+      return (await invoke('cleanup_scan', { drivers: true })).items[0];
     case 'cleanup_scan':
       await sleep(600);
       return {
@@ -684,7 +722,7 @@ async function run(cmd, a) {
           { id: 'browsers', name: 'Browsers & chat apps', desc: 'Disk caches only — never cookies, history or passwords' },
           { id: 'apps', name: 'Creative & game tools', desc: 'Preview and asset caches from Adobe, Unity, Unreal and Steam' },
         ],
-        items: CLEAN.map(([id, pack, name, b, tier, admin, suggested]) => ({
+        items: CLEAN.filter((c) => a?.drivers ? c[0] === 'drivers' : c[0] !== 'drivers').map(([id, pack, name, b, tier, admin, suggested]) => ({
           id,
           pack,
           name,
@@ -701,13 +739,38 @@ async function run(cmd, a) {
             id === 'drivers'
               ? [{ label: 'dtsapo4asusext.inf 1.2.0.1', bytes: 568 * MB, note: 'oem161.inf' }, { label: 'nvhda.inf 1.3.40.14', bytes: 194 * MB, note: 'oem42.inf' }]
               : id === 'virtual-disks'
-                ? [{ label: 'WSL: Ubuntu', bytes: 61 * GB, note: 'C:\\Users\\alex\\AppData\\Local\\wsl\\{a16c}\\ext4.vhdx' }, { label: 'Docker Desktop', bytes: 17 * GB, note: 'C:\\Users\\alex\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx' }]
+                ? [{ label: 'WSL: Ubuntu', bytes: 61 * GB, note: 'C:\\Users\\alex\\AppData\\Local\\wsl\\{a16c}\\ext4.vhdx', reclaimable: 34 * GB }, { label: 'Docker Desktop', bytes: 17 * GB, note: 'C:\\Users\\alex\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx', reclaimable: 9 * GB }]
                 : [],
-          estimate: id === 'reserved-storage',
+          estimate: id === 'reserved-storage' || id === 'virtual-disks',
           guide: tier === 'guide',
-          steps: id === 'virtual-disks' ? ['wsl --shutdown', 'wsl --manage Ubuntu --set-sparse true', 'wsl -d Ubuntu -u root fstrim -av', 'docker system prune -a   (removes unused images, containers and build cache; then Docker Desktop → Troubleshoot → Clean / Purge data if it is still big)'] : [],
+          steps: id === 'virtual-disks' ? ['wsl -d Ubuntu -u root fstrim -av', "docker builder prune   (deletes Docker's build cache; images, containers and volumes stay)", 'wsl --shutdown   (quit Docker Desktop first)', 'diskpart   (as administrator; then type the lines below for each disk)', 'select vdisk file="C:\\Users\\alex\\AppData\\Local\\wsl\\{a16c}\\ext4.vhdx"', 'compact vdisk', 'exit'] : [],
         })),
       };
+    case 'cleanup_plan': {
+      const [arts, sug, waste] = scanned && !recent ? await Promise.all([invoke('project_artifacts'), invoke('cleanup_suggestions'), invoke('waste_lenses')]) : [[], { compress: [], online: [] }, { installers: [], archives: [] }];
+      const text = (id) => CLEAN_TEXT[id]?.[1] ?? 'Sample: the next install downloads them again.';
+      const step = (key, level, name, cost, path, bytes, more = {}) => ({ key, level, name, cost, path, bytes, about: false, admin: false, later: !NO_BIN && key.startsWith('file:'), overlaps: [], reaches: 0, ...more });
+      const steps = [
+        ...CLEAN.filter((c) => c[4] !== 'guide' && c[0] !== 'page-file' && c[3]).map(([id, , name, b, tier, admin, sugg]) => step(id, tier === 'rebuildable' && sugg ? 'safe' : 'yours', name, text(id), '', b, { admin })),
+        ...arts.map((a) => step(`art:${a.id}`, a.touched < now - 90 * 86400 ? 'rebuild' : 'yours', `${a.project} · ${a.kind}`, `Run ${a.rebuild} in the project to get it back.`, a.path, a.bytes)),
+        ...sug.online.map((x) => step(`online:${x.id}`, 'smaller', `${x.name} · keep in OneDrive only`, 'Files download again when you open them, so they need the internet. Windows frees the space a little later.', x.path, x.bytes, { about: true })),
+        ...sug.compress.map((x) => step(`compress:${x.id}`, 'smaller', `${x.name} · compress`, 'Files stay where they are and open as before. Opening them takes a little more work.', x.path, x.bytes, { about: true, size: x.size })),
+        ...[...waste.installers, ...waste.archives].map((x) => step(`file:${x.id}`, 'yours', x.name, 'Goes to the Recycle Bin. The space comes back when you empty it.', x.path, x.bytes)),
+      ].filter((s) => s.bytes >= 10 * MB);
+      const L = ['safe', 'rebuild', 'smaller', 'yours'];
+      steps.sort((x, y) => L.indexOf(x.level) - L.indexOf(y.level) || y.bytes - x.bytes);
+      let reaches = 0;
+      steps.forEach((s, i) => {
+        for (const b of steps.slice(0, i)) {
+          if (!s.path || !b.path) continue;
+          const [p, q] = [s.path.toLowerCase(), b.path.toLowerCase()];
+          if (p === q || p.startsWith(q + '\\')) s.overlaps.push([b.key, s.bytes]);
+          else if (q.startsWith(p + '\\')) s.overlaps.push([b.key, Math.min(s.bytes, Math.ceil((b.bytes * s.bytes) / (s.size ?? s.bytes)))]);
+        }
+        if (s.level !== 'yours') s.reaches = reaches += Math.max(0, s.bytes - s.overlaps.reduce((t, o) => t + o[1], 0));
+      });
+      return { drive: 'C:', total: 1863 * GB, free: 41 * GB, scanned: scanned && !recent, steps };
+    }
     case 'project_artifacts': {
       const out = [];
       N.forEach((n, i) => {

@@ -16,10 +16,10 @@
     ['leftovers', 'Leftovers'],
     ['broken', 'Broken entries'],
   ];
-  let section = $state('apps');
+  const section = $derived(app.appsSection);
   const opened = $state({ apps: true });
   function pick(id) {
-    section = id;
+    app.appsSection = id;
     opened[id] = true;
   }
   function sectionKeys(e) {
@@ -45,6 +45,7 @@
   let queue = $state([]);
   let running = $state(false);
   let starting = $state(false); // start() is in flight
+  let stopping = $state(false); // asked to stop after the app being removed now
   let pollNote = $state(''); // quiet notice while the queue can't be read
   let timer;
   let dead = false;
@@ -128,12 +129,24 @@
       await api.appsUninstall(order.map((a) => a.id));
       phase = 'queue';
       running = true;
+      stopping = false;
       pollNote = '';
       poll();
     } catch (e) {
       toast(errText(e), 'bad');
     } finally {
       starting = false;
+    }
+  }
+
+  async function stop() {
+    if (stopping) return;
+    stopping = true;
+    try {
+      await api.appsCancel();
+    } catch (e) {
+      stopping = false;
+      toast(errText(e), 'bad');
     }
   }
 
@@ -178,6 +191,11 @@
 
   const done = $derived(queue.filter((j) => !['queued', 'running'].includes(j.state)).length);
   const freed = $derived(queue.filter((j) => j.state === 'removed').reduce((s, j) => s + j.bytes, 0));
+  const removedCount = $derived(queue.filter((j) => j.state === 'removed').length);
+  const outcome = $derived(
+    freed ? `Freed ${bytes(freed)}` : removedCount ? `Removed ${plural(removedCount, 'app')}` : queue.some((j) => j.state === 'unconfirmed') ? 'No app was confirmed removed' : 'Nothing was removed',
+  );
+  const size = (a) => (a.bytes ? bytes(a.bytes) : '—'); // 0 means the size isn't known
 
   const initials = (n) =>
     n
@@ -253,7 +271,7 @@
               <span class="muted">{a.publisher || '—'}</span>
             </span>
           </span>
-          <span role="gridcell" class="num r" title={a.size_source === 'scan' ? 'Measured from your scan' : "The vendor's estimate"}>{a.bytes ? bytes(a.bytes) : '—'}{#if a.size_source !== 'scan' && a.bytes}<span class="est">est.</span>{/if}</span>
+          <span role="gridcell" class="num r" title={a.size_source === 'scan' ? 'Measured from your scan' : "The vendor's estimate"}>{size(a)}{#if a.size_source !== 'scan' && a.bytes}<span class="est">est.</span>{/if}</span>
           <span role="gridcell" class="used" title={a.evidence}>
             <span class="conf" aria-label={CONF[a.confidence]}>{#each [1, 2, 3] as k}<i class:on={a.confidence >= k}></i>{/each}</span>
             <span class:stale={a.last_used && a.last_used < nowUnix() - SIX_MONTHS} class:muted={!a.last_used}>{a.last_used ? ago(a.last_used) : 'Unknown'}</span>
@@ -262,12 +280,12 @@
           <span role="gridcell" class="c-rm">{#if a.mode === 'silent'}<span class="badge accent">Silent</span>{:else}<span class="badge warn">Needs you</span>{/if}</span>
         </div>
       {:else}
-        {#if !loading}<p class="empty muted">No apps match.</p>{/if}
+        {#if !loading && !error}<p class="empty muted">No apps match.</p>{/if}
       {/each}
     </div>
 
     <footer class="bar" class:show={sel.length > 0} inert={!sel.length}>
-      <span><b class="num">{bytes(selBytes)}</b> <span class="muted">from {plural(sel.length, 'app')}</span></span>
+      <span>{#if selBytes}<b class="num">{bytes(selBytes)}</b> <span class="muted">from {plural(sel.length, 'app')}</span>{:else}{plural(sel.length, 'app')}{/if}</span>
       <span class="spacer"></span>
       <button class="btn subtle" onclick={() => checked.clear()}>Clear</button>
       <button class="btn primary" onclick={() => (phase = 'review')}>Uninstall {plural(sel.length, 'app')}</button>
@@ -285,7 +303,7 @@
       </div>
       <dl>
         <dt>Size</dt>
-        <dd>{bytes(focusApp.bytes)} <span class="muted">· {focusApp.size_source === 'scan' ? 'measured from your scan' : "vendor's estimate — scan the drive to measure"}</span></dd>
+        <dd>{#if focusApp.bytes}{bytes(focusApp.bytes)} <span class="muted">· {focusApp.size_source === 'scan' ? 'measured from your scan' : "vendor's estimate — scan the drive to measure"}</span>{:else}Unknown <span class="muted">· scan the drive to measure</span>{/if}</dd>
         <dt>Last used</dt>
         <dd>{focusApp.last_used ? `${date(focusApp.last_used)} (${ago(focusApp.last_used)})` : 'Unknown'}</dd>
         <dd class="muted small">{focusApp.evidence}</dd>
@@ -296,7 +314,7 @@
         <dd><code>{focusApp.command}</code></dd>
         {#if focusApp.location}
           <dt>Folder</dt>
-          <dd><button class="path num" onclick={() => api.revealPath(focusApp.location)}><Icon name="open" size={12} />{focusApp.location}</button></dd>
+          <dd><button class="path num" onclick={() => api.revealPath(focusApp.location).catch((e) => toast(errText(e), 'bad'))}><Icon name="open" size={12} />{focusApp.location}</button></dd>
         {/if}
       </dl>
     {:else}
@@ -312,7 +330,7 @@
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="un-title" use:modal={{ onclose: closeDialog, canClose: () => !starting && !(phase === 'queue' && running) }}>
       {#if phase === 'review'}
         <h2 id="un-title">Uninstall {plural(sel.length, 'app')}?</h2>
-        <p class="muted">They run one at a time, in two steps. Each is checked afterwards to confirm it's gone.</p>
+        <p class="muted">They run one at a time{userApps.length && machine ? ', in two steps' : ''}. Each is checked afterwards to confirm it's gone.</p>
         <div class="orders">
           {#if userApps.length}
             <h3>{machine ? 'Step 1 · Just for you' : 'Just for you'}</h3>
@@ -322,7 +340,7 @@
                   <span class="num muted">{i + 1}</span>
                   <span class="on">{a.name}</span>
                   {#if a.mode === 'silent'}<span class="badge accent">Silent</span>{:else}<span class="badge warn">Needs you</span>{/if}
-                  <span class="num muted r">{bytes(a.bytes)}</span>
+                  <span class="num muted r">{size(a)}</span>
                 </li>
               {/each}
             </ol>
@@ -335,22 +353,22 @@
                   <span class="num muted">{userApps.length + i + 1}</span>
                   <span class="on">{a.name}</span>
                   {#if a.mode === 'silent'}<span class="badge accent">Silent</span>{:else}<span class="badge warn">Needs you</span>{/if}
-                  <span class="num muted r">{bytes(a.bytes)}</span>
+                  <span class="num muted r">{size(a)}</span>
                 </li>
               {/each}
             </ol>
           {/if}
         </div>
-        {#if userApps.length}<p class="note"><Icon name="info" size={14} />{plural(userApps.length, 'app')} installed just for you {userApps.length === 1 ? 'is' : 'are'} removed first, with no administrator prompt.</p>{/if}
-        {#if machine}<p class="note"><Icon name="shield" size={14} />{plural(machine, 'app')} {machine === 1 ? 'is' : 'are'} installed for everyone. {#if app.env?.elevated}They are removed together{userApps.length ? ' after the first step' : ''}.{:else}{userApps.length ? 'After the first step, ' : ''}Windows asks for administrator approval once and removes them together.{/if}</p>{/if}
-        {#if needs}<p class="note"><Icon name="warn" size={14} />{plural(needs, 'app')} {needs === 1 ? 'opens its' : 'open their'} own uninstaller. Inside each step those go last.</p>{/if}
+        {#if userApps.length}<p class="note"><Icon name="info" size={14} />{plural(userApps.length, 'app')} installed just for you {userApps.length === 1 ? 'is' : 'are'} removed{machine ? ' first' : ''}, with no administrator prompt.</p>{/if}
+        {#if machine}<p class="note"><Icon name="shield" size={14} />{plural(machine, 'app')} {machine === 1 ? 'is' : 'are'} installed for everyone. {#if app.env?.elevated}{machine === 1 ? 'It is removed' : 'They are removed together'}{userApps.length ? ' after the first step' : ''}.{:else}{userApps.length ? 'After the first step, ' : ''}Windows asks for administrator approval once{machine === 1 ? '' : ' and removes them together'}.{/if}</p>{/if}
+        {#if needs}<p class="note"><Icon name="warn" size={14} />{plural(needs, 'app')} {needs === 1 ? 'opens its' : 'open their'} own uninstaller.{#if userApps.length && machine}{' '}Inside each step those go last.{:else if needs < sel.length}{' '}Those go last.{/if}</p>{/if}
         <Responsibility />
         <div class="dlg-actions">
           <button class="btn" disabled={starting} onclick={() => (phase = 'browse')}>Cancel</button>
           <button class="btn primary" disabled={starting} onclick={start}>{starting ? 'Starting…' : 'Start uninstalling'}</button>
         </div>
       {:else}
-        <h2 id="un-title">{running ? `Uninstalling ${done + 1 > queue.length ? queue.length : done + 1} of ${queue.length}` : `Freed ${bytes(freed)}`}</h2>
+        <h2 id="un-title">{running ? `Uninstalling ${done + 1 > queue.length ? queue.length : done + 1} of ${queue.length}` : outcome}</h2>
         {#if pollNote}<p class="muted small" role="status">{pollNote}</p>{/if}
         <div class="qbar"><i style="width:{queue.length ? (done / queue.length) * 100 : 0}%"></i></div>
         <div class="queue">
@@ -364,13 +382,13 @@
                 {#if j.state === 'running' && j.mode !== 'silent'}<span class="muted small">Waiting for you in its uninstaller window</span>{/if}
                 {#if j.detail}<span class="muted small">{j.detail}</span>{/if}
               </span>
-              <span class="num muted">{j.state === 'removed' ? bytes(j.bytes) : STATE[j.state] ?? j.state}</span>
+              <span class="num muted">{j.state === 'removed' ? size(j) : STATE[j.state] ?? j.state}</span>
             </div>
           {/each}
         </div>
         <div class="dlg-actions">
           {#if running}
-            <button class="btn" onclick={() => api.appsCancel()}>Stop after this one</button>
+            <button class="btn" aria-disabled={stopping} onclick={stop}>{stopping ? 'Stopping after this one…' : 'Stop after this one'}</button>
           {:else}
             <button class="btn primary" data-autofocus onclick={finish}>Done</button>
           {/if}

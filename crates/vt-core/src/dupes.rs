@@ -566,7 +566,7 @@ pub struct FolderCandidate {
 
 /// Duplicate folders, step 1 of 2: folders under `focus` (at least `min` bytes) whose
 /// names, sizes and layout match another's, in groups. From the tree alone, all files
-/// counted (also those under `min`); reads nothing, so it is quick under the tree lock.
+/// counted (also those under `min`). Reads no files, but takes seconds on millions of them.
 /// [`verify_folders`] then reads them without the lock.
 pub fn folder_candidates(t: &Tree, focus: u32, min: u64) -> Vec<Vec<FolderCandidate>> {
     if (focus as usize) >= t.len() || t.is_gone(focus) || !t.is_dir(focus) {
@@ -589,17 +589,31 @@ pub fn folder_candidates(t: &Tree, focus: u32, min: u64) -> Vec<Vec<FolderCandid
         }
     }
 
+    // Only a folder with a twin of the same size and file count can match, so only those and
+    // what is below them need a digest. `nodes` lists every folder before what is in it.
+    let offered = |d: u32| d != focus && t.is_dir(d) && t.files(d) != 0 && t.alloc(d) >= min;
+    let mut twins: HashMap<(u32, u64), u32> = HashMap::new();
+    for &d in nodes.iter().filter(|&&d| offered(d)) {
+        *twins.entry((t.files(d), t.size(d))).or_default() += 1;
+    }
+    let mut need = vec![false; t.len()];
+    nodes.retain(|&d| {
+        let inherited = d != focus && need[t.parent(d) as usize];
+        need[d as usize] = inherited || (offered(d) && twins[&(t.files(d), t.size(d))] > 1);
+        need[d as usize]
+    });
+    drop((twins, need));
+
     // Stage 1: bottom-up structural metadata digest.
-    let mut clean: HashMap<u32, bool> = HashMap::with_capacity(nodes.len());
+    let mut clean = vec![false; t.len()];
     let mut sig: HashMap<u32, [u8; 32]> = HashMap::new();
     for &i in nodes.iter().rev() {
         let f = t.flags(i);
         if f & (F_DENIED | F_CLOUD | F_REPARSE) != 0 {
-            clean.insert(i, false);
             continue;
         }
         if !t.is_dir(i) {
-            clean.insert(i, f & F_LINK_ALIAS == 0);
+            clean[i as usize] = f & F_LINK_ALIAS == 0;
             continue;
         }
         let mut ok = true;
@@ -608,7 +622,7 @@ pub fn folder_candidates(t: &Tree, focus: u32, min: u64) -> Vec<Vec<FolderCandid
             if t.flags(c) & F_GONE != 0 {
                 continue;
             }
-            if !clean.get(&c).copied().unwrap_or(false) {
+            if !clean[c as usize] {
                 ok = false;
                 break;
             }
@@ -617,7 +631,7 @@ pub fn folder_candidates(t: &Tree, focus: u32, min: u64) -> Vec<Vec<FolderCandid
             let sub = if is_dir { sig.get(&c).copied().unwrap_or([0u8; 32]) } else { [0u8; 32] };
             entries.push((name_ci, is_dir, t.size(c), sub));
         }
-        clean.insert(i, ok);
+        clean[i as usize] = ok;
         if ok && !entries.is_empty() {
             entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
             let mut h = blake3::Hasher::new();
@@ -636,7 +650,7 @@ pub fn folder_candidates(t: &Tree, focus: u32, min: u64) -> Vec<Vec<FolderCandid
     // Group candidate folders by (files, size, meta_digest) and prune nested duplicates.
     let mut by_sig: HashMap<(u32, u64, [u8; 32]), Vec<u32>> = HashMap::new();
     for (&d, &dg) in &sig {
-        if d == focus || t.files(d) == 0 || t.alloc(d) < min {
+        if !offered(d) {
             continue;
         }
         by_sig.entry((t.files(d), t.size(d), dg)).or_default().push(d);

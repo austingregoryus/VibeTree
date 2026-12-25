@@ -87,9 +87,7 @@ pub async fn apps_list(state: State<'_, Shared>, refresh: bool) -> Result<AppsDt
                 return Ok(AppsDto { apps: a, tracking: t });
             }
         }
-        let g = shared.tree.read().map_err(err)?;
-        let (a, t) = apps::list(g.as_ref(), win::now_unix());
-        drop(g);
+        let (a, t) = crate::with_live_tree(&shared, |t| apps::list(t, win::now_unix()))?;
         *shared.apps.cache.lock().map_err(err)? = Some((a.clone(), t.clone()));
         Ok(AppsDto { apps: a, tracking: t })
     })

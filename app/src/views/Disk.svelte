@@ -5,6 +5,7 @@
   import Explorer from '../lib/disk/Explorer.svelte';
 
   let picking = $state(false);
+  const exploring = $derived(!!app.summary && !app.scanning && !picking);
   $effect(() => {
     if (app.scanning) picking = false;
   });
@@ -14,6 +15,14 @@
   <Scanning />
 {:else if !app.summary || picking}
   <Picker onclose={app.summary ? () => (picking = false) : null} />
-{:else}
-  <Explorer onnewscan={() => (picking = true)} />
 {/if}
+{#if app.summary}
+  <!-- Hidden rather than removed, so "Back" and a cancelled scan return to the same tab and folder. -->
+  <div class="keep" hidden={!exploring}><Explorer shown={exploring} onnewscan={() => (picking = true)} /></div>
+{/if}
+
+<style>
+  .keep {
+    height: 100%;
+  }
+</style>

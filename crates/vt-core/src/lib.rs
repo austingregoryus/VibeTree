@@ -7,12 +7,15 @@ pub mod dupes;
 pub mod mft;
 pub mod model;
 pub mod perf;
+pub mod plan;
+pub mod protect;
 pub mod regcheck;
 pub mod findings;
 pub mod history;
 pub mod leftovers;
 pub mod snapshot;
 pub mod treemap;
+pub mod vdisk;
 pub mod walk;
 pub mod win;
 

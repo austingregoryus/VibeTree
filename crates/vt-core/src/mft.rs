@@ -117,6 +117,8 @@ pub fn scan_volume(letter: char, progress: &Progress) -> anyhow::Result<Tree> {
             let parsed: Vec<Parsed> = buf
                 .par_chunks_mut(rec_size)
                 .enumerate()
+                // Handing out single records costs more than parsing them when the PC is busy.
+                .with_min_len(1024)
                 .fold(Parsed::default, |mut acc, (k, rec)| {
                     parse_record(frn0 + k, n_records, rec, &mut acc);
                     acc

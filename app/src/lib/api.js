@@ -40,10 +40,18 @@ export const api = {
   revealPath: (path) => call('reveal_path', { path }),
   openTerminal: (id) => call('open_terminal', { id }),
   openRecycleBin: () => call('open_recycle_bin'),
-  /** items: [{ id, path }] → { removed: [id], freed, failed: [path], error: string | null } */
-  recycle: (items) => call('recycle', { items }),
+  /**
+   * items: [{ id, path }] → { removed: [id], freed, failed: [path], refused: [[path, why]], error: string | null }.
+   * `refused` are the failed paths VibeTree protects; a node's `keep` says the same in advance.
+   */
+  // `permanent` says the person was told this drive has no Recycle Bin (`summary.no_bin`) and
+  // agreed; without it such items are refused.
+  recycle: (items, permanent = false) => call('recycle', { items, permanent }),
   saveSnapshot: (path) => call('save_snapshot', { path }),
+  /** Returns a summary whose `saved` is 'file'. Saved scans can be looked at, not acted on. */
   openSnapshot: (path) => call('open_snapshot', { path }),
+  /** The last finished scan, without its small files (`saved` is 'recent'), or null. */
+  reopenLast: () => call('reopen_last'),
   /** Earlier scans of the current folder: { entries: [{ id, started, mode, denied }], bytes }. */
   historyList: () => call('history_list'),
   grewSelect: (id) => call('grew_select', { id }),
@@ -65,6 +73,15 @@ export const api = {
   /** canonical: { id, path }, targets: [{ id, path }] → { linked: [[id, path]], freed, skipped: [[path, why]] } */
   dupesHardlink: (canonical, targets) => call('dupes_hardlink', { canonical, targets }),
   cleanupScan: () => call('cleanup_scan'),
+  /** The old-drivers rule, or null. Apart from cleanupScan because Windows takes seconds to list drivers. */
+  cleanupDrivers: () => call('cleanup_drivers'),
+  /**
+   * What could go from one drive, least regret first: { drive, total, free, scanned, steps: [{ key,
+   * level: 'safe' | 'rebuild' | 'smaller' | 'yours', name, cost, path, bytes, about, admin,
+   * overlaps: [[key, bytes]], reaches }] }. Keys: a rule id, `art:<id>`, `compress:<id>`, `online:<id>`
+   * or `file:<id>`. See lib/cleanup/plan.js.
+   */
+  cleanupPlan: () => call('cleanup_plan'),
   projectArtifacts: () => call('project_artifacts'),
   wasteLenses: () => call('waste_lenses'),
   systemSpaceAudit: () => call('system_space_audit'),

@@ -3,9 +3,12 @@
   // only draws, labels and hit-tests. Two canvases: the map, and an overlay for hover and
   // selection so moving the mouse never repaints 60k rects.
   import { onMount, untrack } from 'svelte';
-  import { api, decodeRects, CAT, SMALL, AGE, AGE_UNKNOWN, K_FILE, K_DIR_HEADER, K_DIR_INSET, K_DIR_LEAF, K_REST, bytes, pct, date } from '../api.js';
+  import { api, decodeRects, CAT, SMALL, AGE, AGE_UNKNOWN, K_FILE, K_DIR_HEADER, K_DIR_INSET, K_DIR_LEAF, K_REST, bytes, pct, date, plural } from '../api.js';
+  import { countsKnown } from './actions.js';
 
-  let { focus, lens = 'type', depth = 4, version = 0, selected = null, onselect, onzoom } = $props();
+  const FOLDER = '#5C5F67'; // a folder not drawn open, when nothing says what is in it
+
+  let { focus, lens = 'type', depth = 4, version = 0, selected = null, onselect, onzoom, onmenu } = $props();
 
   let wrap, mapCanvas, overCanvas;
   let w = $state(0),
@@ -18,10 +21,18 @@
   let paths = new Map();
   let hoverPath = $state('');
   let focusAlloc = $state(0);
+  let focusName = $state('');
   let accentCache = '';
+  let theme = $state(0); // bumped when Windows switches between light and dark
 
   onMount(() => {
     accentCache = css('--accent');
+    const scheme = matchMedia('(prefers-color-scheme: light)');
+    const onscheme = () => {
+      accentCache = '';
+      theme++;
+    };
+    scheme.addEventListener('change', onscheme);
     const ro = new ResizeObserver(([e]) => {
       const nw = Math.floor(e.contentRect.width);
       const nh = Math.floor(e.contentRect.height);
@@ -31,7 +42,10 @@
       h = nh;
     });
     ro.observe(wrap);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      scheme.removeEventListener('change', onscheme);
+    };
   });
 
   // Fetch layout when the inputs change (resize debounced).
@@ -51,6 +65,7 @@
           lastVersion = args[4];
         }
         focusAlloc = root.alloc;
+        focusName = root.name;
         const rs = decodeRects(buf);
         await loadNames(rs);
         if (my !== seq) return;
@@ -84,7 +99,19 @@
     if (r.kind === K_REST) return SMALL;
     if (lens === 'age') return r.age === 255 ? AGE_UNKNOWN : AGE[r.age]?.color ?? AGE_UNKNOWN;
     if (r.kind === K_FILE) return CAT[r.cat]?.color ?? CAT[8].color;
-    return '#5C5F67'; // folder not drawn open
+    // A folder carries the type that takes the most space in it, or 255.
+    return CAT[r.cat] ? mix(CAT[r.cat].color, FOLDER, 0.18) : FOLDER;
+  }
+
+  // Folders are a little greyer than files of the same type, so the two still tell apart.
+  const mixes = new Map();
+  function mix(a, b, t) {
+    const key = a + b + t;
+    if (!mixes.has(key)) {
+      const ch = (i) => Math.round(parseInt(a.slice(i, i + 2), 16) * (1 - t) + parseInt(b.slice(i, i + 2), 16) * t);
+      mixes.set(key, '#' + [1, 3, 5].map((i) => ch(i).toString(16).padStart(2, '0')).join(''));
+    }
+    return mixes.get(key);
   }
 
   let hatch;
@@ -138,8 +165,9 @@
     return lo < 2 ? '' : text.slice(0, lo) + '…';
   }
 
-  // Repaint the map when rects or lens change.
+  // Repaint the map when rects, lens or the Windows theme change.
   $effect(() => {
+    void theme;
     const rs = rects;
     const l = lens;
     if (!mapCanvas || !w) return;
@@ -310,28 +338,59 @@
     if (r) onselect?.(r.id);
   }
 
+  function oncontextmenu(e) {
+    e.preventDefault();
+    const r = at(e);
+    if (r) onmenu?.(r.id, e.clientX, e.clientY);
+  }
+
   function ondblclick(e) {
     const r = at(e);
     if (r && r.kind !== K_FILE) onzoom?.(r.id);
   }
 
   const hn = $derived(hover ? names.get(hover.r.id) : null);
+  // "Small items" blocks carry their folder's id. Blocks share the area of the folder they are in
+  // by size, so the size of this one follows from the blocks around it.
+  const rest = $derived.by(() => {
+    const r = hover?.r;
+    if (r?.kind !== K_REST) return null;
+    const inFocus = r.id === focus;
+    const p = inFocus ? null : rects.find((q) => q.id === r.id && q.kind !== K_REST);
+    const area = p ? (p.kind === K_DIR_HEADER ? (p.w - 2) * (p.h - 19) : (p.w - 2) * (p.h - 2)) : w * h;
+    const alloc = inFocus ? focusAlloc : (hn?.alloc ?? 0);
+    return { name: inFocus ? focusName : (hn?.name ?? ''), inFocus, bytes: area > 0 ? alloc * Math.min(1, (r.w * r.h) / area) : 0 };
+  });
   const tipLeft = $derived(hover ? (hover.x + 300 > w ? hover.x - 296 : hover.x + 16) : 0);
   const tipTop = $derived(hover ? (hover.y + 120 > h ? hover.y - 108 : hover.y + 16) : 0);
 
-  // Legend: area per colour in the current view.
+  // Legend: the same totals as the Types & age tab, so the two always agree.
+  let totals = $state.raw(null);
+  let totalSeq = 0;
+  $effect(() => {
+    const f = focus;
+    void version;
+    const my = ++totalSeq;
+    api.breakdown(f).then((b) => my === totalSeq && (totals = b), () => my === totalSeq && (totals = null));
+  });
   const legend = $derived.by(() => {
-    const area = new Map();
+    const age = lens === 'age';
+    const sums = (age ? totals?.ages : totals?.cats) ?? [];
+    const total = sums.reduce((s, v) => s + v, 0) || 1;
+    // How much of the map each colour covers, so every colour big enough to notice gets a name.
+    const seen = w * h * 0.002;
+    const area = { dir: 0, rest: 0 };
     for (const r of rects) {
       if (r.kind === K_DIR_HEADER || r.kind === K_DIR_INSET) continue;
-      const key = r.kind === K_REST ? 'rest' : lens === 'age' ? r.age : r.kind === K_FILE ? r.cat : 'dir';
-      area.set(key, (area.get(key) ?? 0) + r.w * r.h);
+      const key = r.kind === K_REST ? 'rest' : age ? (r.age === 255 ? AGE.length : r.age) : CAT[r.cat] ? r.cat : 'dir';
+      area[key] = (area[key] ?? 0) + r.w * r.h;
     }
-    const total = w * h || 1;
-    const items = lens === 'age' ? AGE.map((a, i) => ({ key: i, ...a })) : CAT.map((c, i) => ({ key: i, ...c }));
-    const out = items.filter((it) => area.get(it.key) > total * 0.002).map((it) => ({ ...it, share: area.get(it.key) / total }));
-    if (lens === 'type' && area.get('dir') > total * 0.002) out.push({ key: 'dir', name: 'Folders (zoom to see inside)', color: '#5C5F67', share: area.get('dir') / total });
-    if (area.get('rest') > total * 0.002) out.push({ key: 'rest', name: 'Many small items', color: SMALL, share: area.get('rest') / total });
+    const out = sums
+      .map((v, i) => ({ key: i, v, share: (v / total) * 100, ...(age ? AGE[i] ?? { name: 'Unknown', color: AGE_UNKNOWN } : CAT[i]) }))
+      .filter((it) => it.share >= 0.5 || area[it.key] > seen);
+    if (!age) out.sort((a, b) => b.v - a.v);
+    if (area.dir > seen) out.push({ key: 'dir', name: 'Folders (zoom to see inside)', color: FOLDER });
+    if (area.rest > seen) out.push({ key: 'rest', name: 'Many small items', color: SMALL });
     return out;
   });
 </script>
@@ -348,22 +407,29 @@
       onmouseleave={() => ((hover = null), (hoverRect = null))}
       {onclick}
       {ondblclick}
+      {oncontextmenu}
       aria-hidden="true"
     ></canvas>
     {#if loading && !rects.length}<div class="loading muted">Laying out…</div>{/if}
     {#if !loading && !rects.length && w}<div class="loading muted">This folder is empty</div>{/if}
-    {#if hover && hn}
+    {#if hover && rest?.name}
       <div class="tip" style="left:{tipLeft}px;top:{tipTop}px">
-        <b>{hover.r.kind === K_REST ? `Small items in ${hn.name}` : hn.name}</b>
+        <b>Small items in {rest.name}</b>
+        <div class="tip-row"><span class="num">About {bytes(rest.bytes)}</span><span class="muted">{pct(rest.bytes, focusAlloc).toFixed(1)}% of view</span></div>
+        <div class="muted">Too small to draw one by one. {rest.inFocus ? 'The Folders tab lists them.' : `Double-click to open ${rest.name}.`}</div>
+      </div>
+    {:else if hover && hn && hover.r.kind !== K_REST}
+      <div class="tip" style="left:{tipLeft}px;top:{tipTop}px">
+        <b>{hn.name}</b>
         <div class="tip-row"><span class="num">{bytes(hn.alloc)}</span><span class="muted">{pct(hn.alloc, focusAlloc).toFixed(1)}% of view</span></div>
-        {#if hn.dir}<div class="muted">{hn.files.toLocaleString()} files · changed {date(hn.mtime)}</div>{:else}<div class="muted">Modified {date(hn.mtime)}</div>{/if}
+        {#if hn.dir}<div class="muted">{countsKnown() ? `${plural(hn.files, 'file')} · changed` : 'Changed'} {date(hn.mtime)}</div>{:else}<div class="muted">Modified {date(hn.mtime)}</div>{/if}
         {#if hoverPath}<div class="tip-path num">{hoverPath}</div>{/if}
       </div>
     {/if}
   </div>
   <div class="legend">
     {#each legend as l (l.key)}
-      <span class="lg"><i style="background:{l.color}"></i>{l.name}<span class="muted num">{Math.round(l.share * 100)}%</span></span>
+      <span class="lg"><i style="background:{l.color}"></i>{l.name}{#if l.share != null}<span class="muted num">{l.share.toFixed(1)}%</span>{/if}</span>
     {/each}
   </div>
 </div>

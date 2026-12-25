@@ -37,12 +37,14 @@ The installer isn't code-signed yet, so Windows SmartScreen may warn about an un
 - Tree, treemap (coloured by type or age), largest files, type and age breakdowns, and search.
 - **What grew:** compares the scan with earlier scans of the same drive and shows where space went since then.
 - **Duplicates:** finds identical files by size and then by full-content hash, and identical folders. You can send extra copies to the Recycle Bin, or merge them into NTFS hard links.
+- Opens on the last scan straight away. That copy is for looking only: small files are left out, and nothing can be removed until you scan again.
 - Hard links, compressed and sparse files, cloud placeholders and links are counted the way Windows allocates them, so totals match the drive.
 
 **Cleanup**
+- **Free up space:** say how much you need, and VibeTree picks what you would miss least: caches first, then build folders of projects nobody has touched for three months, then compression and OneDrive. Anything gone for good, big to download again or still in use is listed but never picked for you. Things that sit inside one another are counted once, and everything goes through one review. `vt plan --free 30G` prints the same plan and removes nothing.
 - Over 60 rules for developer caches (npm, pip, uv, Cargo, NuGet, Gradle, Go and others), AI model caches, browser and app caches, temp files, crash dumps and Windows Update leftovers. Each rule says what it removes, what that costs you, and whether it needs administrator rights.
 - Project build folders (`node_modules`, `target`, `bin/obj` and others) found by the scan.
-- Suggestions from the scan: old installers and archives already extracted, folders worth NTFS-compressing, OneDrive files that can be made online-only, and an explanation of system space (hibernation file, reserved storage, WSL and Docker disks) with the steps to reclaim it.
+- Suggestions from the scan: old installers and archives already extracted, folders worth NTFS-compressing, OneDrive files that can be made online-only, and an explanation of system space (hibernation file, reserved storage, WSL and Docker disks) with the steps to reclaim it. For WSL and Docker disks, VibeTree reads the image and says about how much compacting it would give back, which is often far less than its size.
 
 **Apps**
 - Installed programs with their size, last-used evidence and the exact uninstall command. Uninstall several in one queue.
@@ -70,7 +72,8 @@ These use the sample data the UI shows when it runs in a browser, so the names a
 ## Safety model
 
 - Nothing is removed without a confirmation that lists exactly what will be removed.
-- Files and folders go to the Recycle Bin wherever Windows allows it.
+- Files and folders go to the Recycle Bin wherever there is one. Shares, mapped network drives and USB sticks have none: VibeTree says so and asks before it deletes anything there for good.
+- Windows itself, whole drives, account folders and boot files are refused, whatever is selected.
 - The UI passes the backend only ids from the current scan, never paths. The backend looks up each target itself and re-checks it right before acting, and refuses if it changed.
 - Deletion and compression never follow junctions or symbolic links.
 - Administrator work runs in a separate helper after a UAC prompt, and the helper shows its own confirmation. See [How elevation works](#how-elevation-works).
@@ -94,6 +97,7 @@ Command line:
 ```bash
 cargo run -p vt-cli --release -- scan C:\Windows --top 20
 cargo run -p vt-cli --release -- clean
+cargo run -p vt-cli --release -- plan --free 30G
 cargo run -p vt-cli --release -- apps --top 50
 cargo run -p vt-cli --release -- perf 30 --top 20
 ```
@@ -104,7 +108,7 @@ Tests: `cargo test -p vt-core -p vibetree`.
 
 | Path | What it is |
 |---|---|
-| `crates/vt-core` | Everything that touches the disk: the folder walker, the NTFS file-table reader, the tree model, treemap layout, snapshots and history, cleanup rules, duplicates, leftovers, the registry check, and the installed-apps inventory. Also the process sampler (`perf.rs`) and the slowdown rules (`findings.rs`). No UI code. |
+| `crates/vt-core` | Everything that touches the disk: the folder walker, the NTFS file-table reader, the tree model, treemap layout, snapshots and history, cleanup rules, the "Free up space" planner, protected places, WSL and Docker disk images, duplicates, leftovers, the registry check, and the installed-apps inventory. Also the process sampler (`perf.rs`) and the slowdown rules (`findings.rs`). No UI code. |
 | `crates/vt-cli` | `vt`, a command-line front end to the core. Useful for testing scans without the app. |
 | `app/src-tauri` | The desktop app's Rust side: Tauri commands over `vt-core`, plus the elevated helper modes of the same exe. |
 | `app/src` | The Svelte UI. `src/lib/mock.js` is a synthetic backend that loads only when the UI runs in a plain browser. |

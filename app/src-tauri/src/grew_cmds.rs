@@ -48,6 +48,12 @@ pub fn remember(t: &Tree) {
     });
 }
 
+/// The newest scan in the history, if there is one and it can be read.
+pub fn last() -> Option<Tree> {
+    let dir = dir().ok()?;
+    history::load(&dir, &history::latest(&dir)?).map_err(|_| applog::warn("the last scan couldn't be reopened")).ok()
+}
+
 #[derive(Serialize)]
 pub struct BaseDto {
     id: String,

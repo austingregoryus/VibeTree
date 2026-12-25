@@ -28,7 +28,8 @@ function tabbables(node) {
  *   use:modal={{ onclose, canClose, outside }}
  * Moves focus in (an element marked data-autofocus wins, else the first control), traps Tab,
  * closes on Escape when `canClose()` allows it, makes everything else on the page inert, and
- * restores focus on destroy. `outside: true` also closes on a press outside (popovers).
+ * restores focus on destroy. `outside: true` also closes on a press outside (popovers). The
+ * toast stays usable: Tab reaches its buttons last, and a press on it is not a press outside.
  */
 export function modal(node, initial = {}) {
   let opts = initial;
@@ -70,12 +71,16 @@ export function modal(node, initial = {}) {
       }
     } else if (e.key === 'Tab') {
       const list = tabbables(node);
-      if (!list.length) return e.preventDefault();
+      const notice = document.querySelector('[data-toast]');
+      const beyond = notice ? tabbables(notice) : [];
+      if (!list.length) return (e.preventDefault(), beyond[0]?.focus());
       const first = list[0];
       const last = list[list.length - 1];
       const a = document.activeElement;
-      if (e.shiftKey && (a === first || a === node)) (e.preventDefault(), last.focus());
-      else if (!e.shiftKey && a === last) (e.preventDefault(), first.focus());
+      // Focus can start on something that isn't a tab stop, such as the heading above them.
+      const atTop = a === first || !!(first.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_PRECEDING);
+      if (e.shiftKey && atTop) (e.preventDefault(), (beyond[beyond.length - 1] ?? last).focus());
+      else if (!e.shiftKey && a === last) (e.preventDefault(), (beyond[0] ?? first).focus());
       else if (!node.contains(a)) (e.preventDefault(), first.focus());
     }
   }
@@ -92,7 +97,7 @@ export function modal(node, initial = {}) {
   // Inert elements are not hit-test targets, so a click on one lands on something else.
   // Listening for click, not pointerdown, keeps the trigger from reopening what this closes.
   const onpress = (e) => {
-    if (opts.outside && !node.contains(e.target) && (opts.canClose?.() ?? true)) opts.onclose?.();
+    if (opts.outside && !node.contains(e.target) && !e.target.closest?.('[data-toast]') && (opts.canClose?.() ?? true)) opts.onclose?.();
   };
   document.addEventListener('click', onpress, true);
 
